@@ -1,0 +1,475 @@
+# BFCL Multi-turn Milestone 项目运行指南
+
+本文说明如何在一台新机器上安装、验证并运行阶段一实验。
+
+## 1. 需要上传哪些文件
+
+建议直接上传完整目录：
+
+```text
+berkeley-function-call-leaderboard/
+├── bfcl_eval/                   # BFCL 官方代码、数据、后端和 checker
+├── milestone_stage1/            # 本项目代码
+├── scripts/
+│   └── evaluate_bfcl_multi_turn.py
+├── pyproject.toml
+└── .env                         # 可选，不建议上传到公开仓库
+```
+
+只上传 `milestone_stage1/` 不能独立运行，因为项目会直接导入：
+
+- BFCL 数据集；
+- BFCL multi-turn backend；
+- BFCL 官方 `state_checker` 和 `response_checker`；
+- `scripts/evaluate_bfcl_multi_turn.py` 中的真实模型客户端。
+
+推荐使用 Linux、WSL 或其他与 Linux 接近的 Python 环境。
+
+## 2. 进入项目根目录
+
+后续命令都应在 BFCL 仓库根目录执行：
+
+```bash
+cd berkeley-function-call-leaderboard
+```
+
+可用以下命令确认当前位置：
+
+```bash
+test -f pyproject.toml
+test -d bfcl_eval
+test -d milestone_stage1
+```
+
+三条命令均无报错即可继续。
+
+## 3. 创建 Python 环境
+
+### Linux、macOS 或 WSL
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install --upgrade pip
+python3 -m pip install -e .
+```
+
+### Windows PowerShell
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e .
+```
+
+如果需要本地 sentence-transformers embedding，额外安装：
+
+```bash
+python3 -m pip install sentence-transformers
+```
+
+## 4. 先运行无 API 测试
+
+执行：
+
+```bash
+python3 -m unittest discover -s milestone_stage1/tests -v
+```
+
+预期结果类似：
+
+```text
+Ran 8 tests
+
+OK
+```
+
+这些测试不调用真实模型 API，主要检查：
+
+- GT milestone 图构建；
+- BFCL GT-first 状态匹配；
+- 多个等价状态节点的 embedding 消歧；
+- 自环节点；
+- 相同情景更新边和不同情景新增平行边；
+- 失败轨迹写入当前节点；
+- 同一个 BFCL turn 内失败后重试；
+- 报告和图数据的基本结构。
+
+## 5. 配置文件
+
+默认示例配置位于：
+
+```text
+milestone_stage1/config.example.json
+```
+
+默认配置使用：
+
+```text
+generator.provider = rule
+embedding.provider = hash
+agent.provider = gt
+```
+
+这套配置只用于验证程序流程，不能作为正式的语义实验结果。
+
+主要参数：
+
+```json
+{
+  "episodes": 30,
+  "mode": "full",
+  "failure_memories_per_prompt": 2,
+  "terminate_on_first_failure": false,
+  "thresholds": {
+    "situation_merge": 0.9,
+    "situation_retrieval": 0.0
+  },
+  "agent": {
+    "max_steps_per_turn": 20
+  }
+}
+```
+
+参数含义：
+
+- `episodes`：重复运行同一 BFCL case 的次数；
+- `mode`：`baseline`、`milestone_only` 或 `full`；
+- `failure_memories_per_prompt`：每次提示最多注入多少条最近失败轨迹；
+- `terminate_on_first_failure=false`：一次失败后继续当前 turn，而不是立即结束 episode；
+- `situation_merge`：新成功情景与已有边情景的合并阈值；
+- `situation_retrieval`：执行前检索边时的最低情景相似度；
+- `max_steps_per_turn`：BFCL turn 的步数设置，代码会限制在 BFCL 官方上限内。
+
+BFCL 官方设置为 `MAXIMUM_STEP_LIMIT=20`。官方实现使用 `range(limit + 1)`，因此实际允许索引 `0..20` 的最多 21 次累计模型查询机会。失败重试不会刷新这份预算。
+
+## 6. 使用 GT 构建 milestone 图
+
+先创建输出目录：
+
+```bash
+mkdir -p milestone_stage1/artifacts
+```
+
+构建 `multi_turn_base_0`：
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.example.json \
+  build-gt \
+  --case-id multi_turn_base:multi_turn_base_0 \
+  --output milestone_stage1/artifacts/base_0_graph.json
+```
+
+成功后会显示：
+
+```text
+Graph written to milestone_stage1/artifacts/base_0_graph.json
+nodes=... edges=... turns=...
+```
+
+case selector 格式为：
+
+```text
+BFCL_CATEGORY:CASE_ID
+```
+
+例如：
+
+```text
+multi_turn_base:multi_turn_base_0
+multi_turn_miss_func:multi_turn_miss_func_0
+multi_turn_miss_param:multi_turn_miss_param_0
+multi_turn_long_context:multi_turn_long_context_0
+```
+
+## 7. 使用 GT agent 验证完整流程
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.example.json \
+  run \
+  --graph milestone_stage1/artifacts/base_0_graph.json \
+  --case-id multi_turn_base:multi_turn_base_0 \
+  --episodes 3 \
+  --mode full \
+  --agent gt \
+  --output-dir milestone_stage1/artifacts/base_0_gt_validation
+```
+
+注意：
+
+- `--graph` 的 case 必须与 `--case-id` 相同；
+- `--output-dir` 不能是已经存在的目录；
+- CLI 不会覆盖旧实验目录；
+- 输入 GT 图不会被原地修改，更新后的图写入输出目录。
+
+检查图信息：
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.example.json \
+  inspect \
+  --graph milestone_stage1/artifacts/base_0_graph.json
+```
+
+## 8. 配置真实模型
+
+复制一份配置：
+
+```bash
+cp milestone_stage1/config.example.json \
+  milestone_stage1/config.real.json
+```
+
+将 `config.real.json` 中的 provider 改为真实模型：
+
+```json
+{
+  "generator": {
+    "provider": "openai_compatible",
+    "model": "YOUR_MILESTONE_MODEL",
+    "base_url": "https://YOUR_ENDPOINT/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "temperature": 0.0,
+    "timeout_seconds": 120,
+    "max_retries": 3
+  },
+  "embedding": {
+    "provider": "openai_compatible",
+    "model": "YOUR_EMBEDDING_MODEL",
+    "base_url": "https://YOUR_ENDPOINT/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "timeout_seconds": 120
+  },
+  "agent": {
+    "provider": "model",
+    "model": "YOUR_AGENT_MODEL",
+    "temperature": 0.001,
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "ollama_num_ctx": 8192,
+    "max_steps_per_turn": 20
+  }
+}
+```
+
+`dimensions` 只控制本地 `hash` embedding 的长度；使用
+`openai_compatible` 或 `sentence_transformers` 时会直接采用服务返回的向量。
+
+在仓库根目录创建 `.env`：
+
+```env
+OPENAI_API_KEY=YOUR_API_KEY
+OPENAI_BASE_URL=https://YOUR_ENDPOINT/v1
+```
+
+程序启动时会读取仓库根目录的 `.env`。环境变量 `OPENAI_BASE_URL` 会覆盖配置文件中的 `base_url`。
+
+不要将包含真实密钥的 `.env` 提交到公开仓库。
+
+## 9. 正式构建 GT 图
+
+正式实验的 milestone 文本和 embedding 应由真实 provider 生成，因此需要使用真实配置重新建图：
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.real.json \
+  build-gt \
+  --case-id multi_turn_base:multi_turn_base_0 \
+  --output milestone_stage1/artifacts/base_0_real_graph.json
+```
+
+不要使用 rule/hash 构建的验证图作为正式语义实验图。
+
+图文件会记录 embedding provider 和模型。运行时配置的 embedding provider/model 必须与建图时一致。
+
+## 10. 运行三个实验组
+
+三个实验组必须从同一份不可变的 GT 初始图开始。
+
+### Baseline
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.real.json \
+  run \
+  --graph milestone_stage1/artifacts/base_0_real_graph.json \
+  --case-id multi_turn_base:multi_turn_base_0 \
+  --episodes 30 \
+  --mode baseline \
+  --agent model \
+  --output-dir milestone_stage1/artifacts/base_0_baseline
+```
+
+### Milestone-only
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.real.json \
+  run \
+  --graph milestone_stage1/artifacts/base_0_real_graph.json \
+  --case-id multi_turn_base:multi_turn_base_0 \
+  --episodes 30 \
+  --mode milestone_only \
+  --agent model \
+  --output-dir milestone_stage1/artifacts/base_0_milestone_only
+```
+
+### Full
+
+```bash
+python3 -m milestone_stage1.cli \
+  --config milestone_stage1/config.real.json \
+  run \
+  --graph milestone_stage1/artifacts/base_0_real_graph.json \
+  --case-id multi_turn_base:multi_turn_base_0 \
+  --episodes 30 \
+  --mode full \
+  --agent model \
+  --output-dir milestone_stage1/artifacts/base_0_full
+```
+
+不要把 `base_0_full/graph.json` 再交给 baseline 或 milestone-only，否则实验组的初始知识不一致。
+
+## 11. 当前在线执行行为
+
+每个 BFCL user turn 的流程为：
+
+```text
+检索当前节点出发的 Situation/Tool Summary
+    ↓
+模型执行工具
+    ↓
+BFCL 官方 state/response checker
+    ↓
+用 state_checker 查找状态相同的 GT milestone
+    ├── 1 个：直接选择
+    ├── 多个：embedding 最高者
+    └── 0 个：NO_GT_STATE_MATCH
+    ↓
+BFCL 是否成功？
+    ├── 成功：进入下一 turn；milestone 选对时才允许更新边
+    └── 失败：
+          失败轨迹写入最后确认节点
+          保留原目标边、环境状态和模型上下文
+          注入新增失败轨迹并重试同一 turn
+          达到 BFCL 累计步数上限才结束 episode
+```
+
+任务成功率只使用 BFCL checker。Milestone 匹配只控制节点选择和边更新。
+
+## 12. 输出文件
+
+每次 `run` 会生成：
+
+```text
+OUTPUT_DIR/
+├── config.json
+├── graph.json
+├── episode_traces.jsonl
+├── episode_metrics.csv
+├── edge_metrics.csv
+├── success_trajectories.jsonl
+├── failure_trajectories.jsonl
+├── summary.json
+└── learning_curve.svg
+```
+
+主要文件：
+
+- `summary.json`：总体正确率、边数量、失败数量、token 和调用统计；
+- `episode_metrics.csv`：每个 episode 的结果、滚动正确率、尝试次数和步数；
+- `episode_traces.jsonl`：每个 turn 的调用、匹配与 BFCL 验证详情；
+- `graph.json`：实验结束后的 milestone 图和边版本；
+- `failure_trajectories.jsonl`：写入节点的失败尝试；
+- `edge_metrics.csv`：每条边的支持次数、版本和成功失败统计；
+- `learning_curve.svg`：十轮滚动正确率曲线。
+
+## 13. 常见问题
+
+### `ModuleNotFoundError: milestone_stage1`
+
+确认当前目录是 BFCL 根目录，并执行：
+
+```bash
+python3 -m pip install -e .
+```
+
+### `OPENAI_API_KEY is not set`
+
+确认 `.env` 位于：
+
+```text
+berkeley-function-call-leaderboard/.env
+```
+
+或者在当前终端设置：
+
+```bash
+export OPENAI_API_KEY=YOUR_API_KEY
+export OPENAI_BASE_URL=https://YOUR_ENDPOINT/v1
+```
+
+### `Embedding dimensions do not match`
+
+建图与运行使用了不同 embedding 模型或维数。必须：
+
+1. 使用同一个 embedding provider；
+2. 使用同一个 embedding model；
+3. 如果使用 `hash` provider，确保 `dimensions` 相同；
+4. 更换模型后重新执行 `build-gt`。
+
+### 输出目录已经存在
+
+CLI 为防止覆盖实验结果，会拒绝已有目录。更换名称：
+
+```bash
+--output-dir milestone_stage1/artifacts/base_0_full_run2
+```
+
+### 为什么失败后没有立即结束
+
+这是当前设计。`terminate_on_first_failure` 默认是 `false`。失败轨迹会写入当前节点，并在相同 BFCL turn 内重新注入，直到成功或达到 BFCL 上限。
+
+如果仅用于旧行为对照，可以在配置中显式设置：
+
+```json
+{
+  "terminate_on_first_failure": true
+}
+```
+
+### 为什么已经 BFCL 成功却没有更新边
+
+任务成功和图更新是两个条件：
+
+```text
+任务成功 = BFCL checker 通过
+
+允许更新边 =
+    BFCL checker 通过
+    且 GT-first milestone 最终选择 expected target
+```
+
+多个 GT 节点状态相同时，如果 embedding 选择了错误节点，本轮仍计为任务成功，但不会更新错误边。
+
+## 14. 推荐的正式实验顺序
+
+```text
+安装环境
+    ↓
+运行 unittest
+    ↓
+配置真实 milestone/embedding/agent 模型
+    ↓
+使用真实配置 build-gt
+    ↓
+保存不可变 GT 初始图
+    ↓
+分别运行 baseline、milestone-only、full
+    ↓
+比较 summary.json、episode_metrics.csv 和 learning_curve.svg
+    ↓
+检查 failure_trajectories 和 edge 版本，解释学习曲线变化
+```
