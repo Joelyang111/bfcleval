@@ -17,7 +17,7 @@ class ThresholdConfig:
 
 @dataclass
 class GeneratorConfig:
-    provider: str = "rule"
+    provider: str = "openai_compatible"
     model: str = "gpt-4o-mini"
     base_url: str = "https://api.openai.com/v1"
     api_key_env: str = "OPENAI_API_KEY"
@@ -53,7 +53,7 @@ class ExperimentConfig:
     episodes: int = 30
     mode: str = "full"
     failure_memories_per_prompt: int = 2
-    terminate_on_first_failure: bool = False
+    terminate_on_first_failure: bool = True
     thresholds: ThresholdConfig = field(default_factory=ThresholdConfig)
     generator: GeneratorConfig = field(default_factory=GeneratorConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)

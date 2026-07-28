@@ -107,12 +107,12 @@ milestone_stage1/config.example.json
 默认配置使用：
 
 ```text
-generator.provider = rule
+generator.provider = openai_compatible
 embedding.provider = hash
 agent.provider = gt
 ```
 
-这套配置只用于验证程序流程，不能作为正式的语义实验结果。
+默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary。
 
 主要参数：
 
@@ -121,7 +121,7 @@ agent.provider = gt
   "episodes": 30,
   "mode": "full",
   "failure_memories_per_prompt": 2,
-  "terminate_on_first_failure": false,
+  "terminate_on_first_failure": true,
   "thresholds": {
     "situation_merge": 0.9,
     "situation_retrieval": 0.0
@@ -137,7 +137,7 @@ agent.provider = gt
 - `episodes`：重复运行同一 BFCL case 的次数；
 - `mode`：`baseline`、`milestone_only` 或 `full`；
 - `failure_memories_per_prompt`：每次提示最多注入多少条最近失败轨迹；
-- `terminate_on_first_failure=false`：一次失败后继续当前 turn，而不是立即结束 episode；
+- `terminate_on_first_failure=true`：一次失败后立即结束当前 episode，开始下一轮；
 - `situation_merge`：新成功情景与已有边情景的合并阈值；
 - `situation_retrieval`：执行前检索边时的最低情景相似度；
 - `max_steps_per_turn`：BFCL turn 的步数设置，代码会限制在 BFCL 官方上限内。
@@ -430,13 +430,13 @@ CLI 为防止覆盖实验结果，会拒绝已有目录。更换名称：
 
 ### 为什么失败后没有立即结束
 
-这是当前设计。`terminate_on_first_failure` 默认是 `false`。失败轨迹会写入当前节点，并在相同 BFCL turn 内重新注入，直到成功或达到 BFCL 上限。
+`terminate_on_first_failure` 默认是 `true`。失败轨迹会写入当前节点，然后立即结束当前 episode，下一轮再注入该失败经验。
 
-如果仅用于旧行为对照，可以在配置中显式设置：
+如果需要在同一 BFCL turn 内继续重试，可以在配置中显式设置：
 
 ```json
 {
-  "terminate_on_first_failure": true
+  "terminate_on_first_failure": false
 }
 ```
 

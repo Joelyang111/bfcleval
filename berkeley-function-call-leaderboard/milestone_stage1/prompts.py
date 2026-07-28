@@ -116,8 +116,25 @@ Update the shared Tool Summary."""
 MEMORY_INJECTION_SYSTEM_PROMPT = """You are currently executing a tool-use task.
 Retrieved memories are guidance, not a mandatory tool sequence.
 Use the Tool Summary to understand the critical objectives and verification conditions.
-Use Failure Trajectories to identify applicable mistakes and avoid repeating them.
 If a memory does not match the current situation, ignore it and reason from current evidence."""
+
+FAILURE_TRAJECTORY_ANALYSIS_PROMPT = """Before acting, analyze up to the two most recent Failure Trajectories using only information observable to the agent at execution time: the user request, current milestone, Tool Summary, tool calls and results, and observable state changes.
+
+For each failure:
+
+1. Preserve the parts supported by successful tool results.
+2. Infer the most likely cause from errors, missing effects, unsupported assumptions, incorrect arguments or ordering, or unnecessary transformations.
+3. Specify what to preserve, what not to repeat, and what must change.
+
+Then create a corrected plan:
+
+* Preserve the successful prefix and revise the earliest failed or unsupported action.
+* Do not copy failed calls. If the same failure appears twice, materially change the action or arguments.
+* Prefer the shortest action sequence directly supported by the request and tool results.
+* Pass tool outputs unchanged unless transformation or formatting is explicitly requested.
+* Verify every function, argument, value, and ordering constraint before execution.
+
+Use Failure Trajectories only as negative evidence. Ignore unrelated failures. If fewer than two are available, analyze those available."""
 
 
 def memory_injection_text(
@@ -132,6 +149,8 @@ Current confirmed milestone:
 
 Retrieved Tool Summary:
 {canonical_json(tool_summary)}
+
+{FAILURE_TRAJECTORY_ANALYSIS_PROMPT}
 
 Relevant Failure Trajectories:
 {canonical_json(failures)}"""

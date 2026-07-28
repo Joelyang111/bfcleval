@@ -13,8 +13,8 @@ This package implements the stage-1 experiment described in the project notes:
 - filter milestone candidates with the official BFCL state checker, then use
   embedding only to disambiguate multiple state-equivalent nodes;
 - update an edge only after BFCL turn validation and correct graph selection;
-- store each failed attempt on the last confirmed milestone node and retry the
-  same turn within the official BFCL step budget.
+- store each failed attempt on the last confirmed milestone node and, by
+  default, start the next episode immediately.
 
 The package imports BFCL datasets, backend classes, and official state/response
 checkers. It does not modify BFCL source files.
@@ -30,17 +30,17 @@ checkers. It does not modify BFCL source files.
 5. A successful trajectory updates an existing edge only when its Situation
    Summary has cosine similarity at least `situation_merge`; otherwise a new
    parallel edge is created.
-6. A failed attempt retains the same target edge and current environment,
-   injects the newly stored failure, and retries until the cumulative BFCL
-   step limit is reached.
+6. A failed attempt is stored on the current node. By default it ends the
+   episode; setting `terminate_on_first_failure=false` enables same-turn
+   retries within the cumulative BFCL step limit.
 7. Every episode resets the BFCL environment and chat state. Only graph memory
    persists.
 
 ## Providers
 
-The dependency-free defaults are intended for orchestration validation:
+The default memory generator uses an OpenAI-compatible LLM:
 
-- `generator.provider=rule`
+- `generator.provider=openai_compatible`
 - `embedding.provider=hash`
 - `agent.provider=gt`
 

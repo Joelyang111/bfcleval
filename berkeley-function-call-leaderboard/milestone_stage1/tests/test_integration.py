@@ -118,14 +118,15 @@ class BFCLIntegrationTests(unittest.TestCase):
         episode = runner.run_episode(0)
         self.assertFalse(episode.success)
         self.assertEqual(episode.first_failure_turn, 0)
-        self.assertEqual(len(graph.data.nodes["m0"].failures), 21)
-        self.assertEqual(episode.turns[0].attempt_count, 21)
-        self.assertTrue(episode.turns[0].step_limit_reached)
+        self.assertEqual(len(graph.data.nodes["m0"].failures), 1)
+        self.assertEqual(episode.turns[0].attempt_count, 1)
+        self.assertFalse(episode.turns[0].step_limit_reached)
 
     def test_failed_attempt_is_injected_and_same_turn_can_recover(
         self,
     ) -> None:
         graph, config = self.build_graph()
+        config.terminate_on_first_failure = False
         agent = FailOnceThenGroundTruthAgent(self.case)
         runner = EpisodeRunner(
             self.case,

@@ -443,7 +443,7 @@ m0
 
 整个 turn 的模型查询次数使用累计预算，重试不会刷新预算。当前代码直接采用 BFCL 官方 `MAXIMUM_STEP_LIMIT=20` 的边界行为，即最多使用索引 `0..20` 的 21 次查询机会。达到上限仍未通过 BFCL checker 时，才把该 turn 记为最终失败并终止 episode。
 
-`terminate_on_first_failure` 的默认值已经改为 `false`。如果显式设为 `true`，仍可恢复旧的首次失败立即停止行为。
+`terminate_on_first_failure` 的默认值为 `true`。首次失败会结束当前 episode，并在下一轮使用已记录的失败轨迹；如需在同一 turn 内继续重试，可显式设为 `false`。
 
 ---
 
