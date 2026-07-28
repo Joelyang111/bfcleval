@@ -88,10 +88,7 @@ def main() -> None:
                     "success_trajectories": len(
                         graph.data.successful_trajectories
                     ),
-                    "failures": sum(
-                        len(node.failures)
-                        for node in graph.data.nodes.values()
-                    ),
+                    "failures": len(graph.data.failed_trajectories),
                 },
                 indent=2,
                 ensure_ascii=False,

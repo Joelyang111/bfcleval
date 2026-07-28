@@ -9,9 +9,9 @@ from .llm_client import OpenAICompatibleChatClient
 from .prompts import (
     MILESTONE_SYSTEM_PROMPT,
     SITUATION_SYSTEM_PROMPT,
-    TOOL_SUMMARY_SYSTEM_PROMPT,
     milestone_user_prompt,
     situation_user_prompt,
+    tool_summary_system_prompt,
     tool_summary_user_prompt,
 )
 from .schemas import NO_NEW_MILESTONE, SituationSummary, ToolSummary, TurnObservation
@@ -34,11 +34,14 @@ class MemoryGenerator(ABC):
     @abstractmethod
     def update_tool_summary(
         self,
-        source_milestone: str,
-        target_milestone: str,
-        existing: ToolSummary,
-        successful_trajectory: dict[str, Any],
-    ) -> tuple[str, ToolSummary, str]:
+        existing_summary: ToolSummary,
+        trajectory: dict[str, Any],
+        trajectory_success: bool,
+        failure_reason: str | None = None,
+        *,
+        source_milestone: str = "",
+        target_milestone: str = "",
+    ) -> dict[str, Any]:
         raise NotImplementedError
 
 
@@ -78,29 +81,42 @@ class PromptMemoryGenerator(MemoryGenerator):
 
     def update_tool_summary(
         self,
-        source_milestone: str,
-        target_milestone: str,
-        existing: ToolSummary,
-        successful_trajectory: dict[str, Any],
-    ) -> tuple[str, ToolSummary, str]:
+        existing_summary: ToolSummary,
+        trajectory: dict[str, Any],
+        trajectory_success: bool,
+        failure_reason: str | None = None,
+        *,
+        source_milestone: str = "",
+        target_milestone: str = "",
+    ) -> dict[str, Any]:
         payload = {
             "source_milestone": source_milestone,
             "target_milestone": target_milestone,
-            "existing_tool_summary": existing.__dict__,
-            "successful_trajectory": successful_trajectory,
+            "existing_summary": existing_summary.__dict__,
+            "success_or_failure": "success" if trajectory_success else "failure",
+            "trajectory": trajectory,
+            "failure_reason": failure_reason,
         }
         raw = self.client.complete(
-            TOOL_SUMMARY_SYSTEM_PROMPT, tool_summary_user_prompt(payload)
+            tool_summary_system_prompt(trajectory_success),
+            tool_summary_user_prompt(payload),
         )
         parsed = parse_json_object(raw)
-        operation = str(parsed.get("operation", "REFINE")).upper()
-        if operation not in {"KEEP", "REFINE", "ADD"}:
-            raise ValueError(f"Invalid Tool Summary operation: {operation}")
-        return (
-            operation,
-            ToolSummary.from_dict(parsed.get("tool_summary")),
-            str(parsed.get("reason", "")),
-        )
+        operations = parsed.get("operations", [])
+        checklist = parsed.get("checklist", [])
+        if not isinstance(operations, list) or not isinstance(checklist, list):
+            raise ValueError("Tool Summary update must contain operations and checklist lists.")
+        for item in operations:
+            if not isinstance(item, dict):
+                raise ValueError("Tool Summary operation must be an object.")
+            operation = str(item.get("operation", "")).upper()
+            if operation not in {"ADD", "EDIT"}:
+                raise ValueError(f"Invalid Tool Summary operation: {operation}")
+            if not str(item.get("content", "")).strip():
+                raise ValueError("Tool Summary operation is missing content.")
+            if operation == "EDIT" and not isinstance(item.get("insight_id"), int):
+                raise ValueError("EDIT operation is missing an integer insight_id.")
+        return {"operations": operations, "checklist": checklist}
 
 
 class RuleBasedMemoryGenerator(MemoryGenerator):
@@ -158,40 +174,41 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
 
     def update_tool_summary(
         self,
-        source_milestone: str,
-        target_milestone: str,
-        existing: ToolSummary,
-        successful_trajectory: dict[str, Any],
-    ) -> tuple[str, ToolSummary, str]:
-        proposed_insight = {
-            "content": (
-                "Preserve confirmed context and verify every required condition "
-                "before treating the milestone transition as complete."
+        existing_summary: ToolSummary,
+        trajectory: dict[str, Any],
+        trajectory_success: bool,
+        failure_reason: str | None = None,
+        *,
+        source_milestone: str = "",
+        target_milestone: str = "",
+    ) -> dict[str, Any]:
+        if trajectory_success:
+            content = (
+                "Verify that all required conditions are confirmed before "
+                "treating the milestone transition as complete."
             )
+            checks = [
+                "required environment state matches the target milestone",
+                "required result evidence confirmed",
+            ]
+        else:
+            content = (
+                "Do not advance on unsupported assumptions; verify required "
+                "conditions and tool outcomes before committing the transition."
+            )
+            checks = list(existing_summary.checklist) + [
+                "transition prerequisites verified",
+            ]
+        existing_contents = {
+            str(item["content"]) for item in existing_summary.key_insights
         }
-        proposed_checks = [
-            "required environment state matches the target milestone",
-            "required result evidence has been confirmed",
-        ]
-        current_contents = {item["content"] for item in existing.key_insights}
-        current_checks = set(existing.checklist)
-        if (
-            proposed_insight["content"] in current_contents
-            and set(proposed_checks).issubset(current_checks)
-        ):
-            return "KEEP", existing, "The successful trajectory is already covered."
-        summary = ToolSummary(
-            key_insights=existing.key_insights
-            + (
-                []
-                if proposed_insight["content"] in current_contents
-                else [proposed_insight]
-            ),
-            checklist=existing.checklist
-            + [item for item in proposed_checks if item not in current_checks],
+        operations = (
+            [] if content in existing_contents else [{"operation": "ADD", "content": content}]
         )
-        operation = "ADD" if not existing.key_insights else "REFINE"
-        return operation, summary, "Added missing stable success conditions."
+        return {
+            "operations": operations,
+            "checklist": list(dict.fromkeys(checks)),
+        }
 
 
 def _observation_payload(observation: TurnObservation) -> dict[str, Any]:

@@ -94,9 +94,7 @@ class BFCLIntegrationTests(unittest.TestCase):
             sum(len(edge.versions) for edge in graph.data.edges.values()),
             initial_versions,
         )
-        self.assertFalse(
-            any(node.failures for node in graph.data.nodes.values())
-        )
+        self.assertFalse(graph.data.failed_trajectories)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             graph_path = Path(temp_dir) / "graph.json"
@@ -106,7 +104,7 @@ class BFCLIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(loaded.data.edges), len(graph.data.edges))
 
-    def test_failed_turn_is_stored_on_last_node(self) -> None:
+    def test_failed_turn_updates_the_expected_transition_edge(self) -> None:
         graph, config = self.build_graph()
         runner = EpisodeRunner(
             self.case,
@@ -118,11 +116,17 @@ class BFCLIntegrationTests(unittest.TestCase):
         episode = runner.run_episode(0)
         self.assertFalse(episode.success)
         self.assertEqual(episode.first_failure_turn, 0)
-        self.assertEqual(len(graph.data.nodes["m0"].failures), 1)
+        self.assertEqual(len(graph.data.failed_trajectories), 1)
+        edge = next(
+            item
+            for item in graph.data.edges.values()
+            if item.source == "m0" and item.target == "m1"
+        )
+        self.assertIn("failure_0_0_attempt_0", edge.failure_trajectory_ids)
         self.assertEqual(episode.turns[0].attempt_count, 1)
         self.assertFalse(episode.turns[0].step_limit_reached)
 
-    def test_failed_attempt_is_injected_and_same_turn_can_recover(
+    def test_failed_attempt_updates_edge_and_same_turn_can_recover(
         self,
     ) -> None:
         graph, config = self.build_graph()
@@ -140,11 +144,8 @@ class BFCLIntegrationTests(unittest.TestCase):
         self.assertTrue(episode.success)
         self.assertIsNone(episode.first_failure_turn)
         self.assertEqual(episode.turns[0].attempt_count, 2)
-        self.assertEqual(len(graph.data.nodes["m0"].failures), 1)
-        self.assertIn(
-            "failure_0_0_attempt_0",
-            agent.memory_texts[1] or "",
-        )
+        self.assertEqual(len(graph.data.failed_trajectories), 1)
+        self.assertIn("transition prerequisites verified", agent.memory_texts[1] or "")
 
     def test_sensitive_state_is_redacted(self) -> None:
         value = redact(

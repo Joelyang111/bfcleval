@@ -80,9 +80,7 @@ def write_reports(
         "nodes": len(graph.data.nodes),
         "edges": len(graph.data.edges),
         "parallel_edges": _parallel_edge_count(graph),
-        "stored_failures": sum(
-            len(node.failures) for node in graph.data.nodes.values()
-        ),
+        "stored_failures": len(graph.data.failed_trajectories),
         "edge_versions": sum(
             len(edge.versions) for edge in graph.data.edges.values()
         ),
@@ -130,11 +128,7 @@ def write_reports(
     )
     _write_jsonl(
         output / "failure_trajectories.jsonl",
-        [
-            failure
-            for node in graph.data.nodes.values()
-            for failure in node.failures
-        ],
+        list(graph.data.failed_trajectories.values()),
     )
     _write_learning_curve(output / "learning_curve.svg", rows)
     return summary

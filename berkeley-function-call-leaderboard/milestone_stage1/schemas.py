@@ -52,18 +52,27 @@ class SituationSummary:
 
 @dataclass
 class ToolSummary:
-    key_insights: list[dict[str, str]] = field(default_factory=list)
+    key_insights: list[dict[str, Any]] = field(default_factory=list)
     checklist: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "ToolSummary":
         raw = raw or {}
-        insights = []
+        insights: list[dict[str, Any]] = []
+        next_id = 1
         for item in raw.get("key_insights", []):
             if isinstance(item, str):
-                insights.append({"content": item})
+                insights.append({"id": next_id, "content": item})
             elif isinstance(item, dict) and item.get("content"):
-                insights.append({"content": str(item["content"])})
+                insight_id = item.get("id", next_id)
+                try:
+                    insight_id = int(insight_id)
+                except (TypeError, ValueError):
+                    insight_id = next_id
+                insights.append(
+                    {"id": insight_id, "content": str(item["content"])}
+                )
+            next_id = max(next_id, *(item["id"] + 1 for item in insights))
         return cls(
             key_insights=insights,
             checklist=[str(item) for item in raw.get("checklist", [])],
@@ -110,6 +119,7 @@ class FailureTrajectory:
     episode_index: int
     turn_index: int
     source_node: str
+    target_node: str
     current_query: list[dict[str, Any]]
     tool_calls: list[list[str]]
     tool_results: list[list[str]]
@@ -131,7 +141,6 @@ class MilestoneNode:
     milestone_text: str
     embedding: list[float]
     source: str = "bfcl_gt"
-    failures: list[FailureTrajectory] = field(default_factory=list)
 
 
 @dataclass
@@ -152,6 +161,7 @@ class EdgeMemory:
     situation_embedding: list[float]
     tool_summary: ToolSummary
     success_trajectory_ids: list[str] = field(default_factory=list)
+    failure_trajectory_ids: list[str] = field(default_factory=list)
     support_count: int = 0
     versions: list[EdgeVersion] = field(default_factory=list)
 
@@ -174,6 +184,7 @@ class MilestoneGraphData:
     edges: dict[str, EdgeMemory] = field(default_factory=dict)
     timeline: list[TurnTimelineEntry] = field(default_factory=list)
     successful_trajectories: dict[str, SuccessTrajectory] = field(default_factory=dict)
+    failed_trajectories: dict[str, FailureTrajectory] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

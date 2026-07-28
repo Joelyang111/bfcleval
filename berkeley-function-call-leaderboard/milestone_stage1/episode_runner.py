@@ -234,6 +234,7 @@ class EpisodeRunner:
                     episode_index=episode_index,
                     turn_index=turn_index,
                     source_node=current_node,
+                    target_node=expected_target,
                     current_query=prepared.messages,
                     tool_calls=agent_output.call_steps,
                     tool_results=agent_output.result_steps,
@@ -249,7 +250,10 @@ class EpisodeRunner:
                     step_limit_reached=step_limit_reached,
                 )
                 if self.config.mode == "full":
-                    self.graph.add_failure(current_node, failure)
+                    updated = self.edge_manager.record_failure(
+                        failure, situation
+                    )
+                    selected_edge_id = updated.edge.edge_id
 
                 attempt_index += 1
                 if (
@@ -325,14 +329,9 @@ class EpisodeRunner:
             return memory_injection_text(
                 current_milestone=node.milestone_text,
                 tool_summary=dataclass_to_dict(ToolSummary()),
-                failures=[],
             )
-        failures = node.failures[
-            -self.config.failure_memories_per_prompt :
-        ]
         summary = edge.tool_summary if edge is not None else ToolSummary()
         return memory_injection_text(
             current_milestone=node.milestone_text,
             tool_summary=dataclass_to_dict(summary),
-            failures=[dataclass_to_dict(item) for item in failures],
         )

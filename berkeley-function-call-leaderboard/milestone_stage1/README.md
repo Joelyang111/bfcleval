@@ -12,9 +12,8 @@ This package implements the stage-1 experiment described in the project notes:
 - run the same case repeatedly while keeping graph memory between episodes;
 - select the nearest milestone by embedding, then validate that selected
   node with the official BFCL state checker;
-- update an edge only after BFCL turn validation and correct graph selection;
-- store each failed attempt on the last confirmed milestone node and, by
-  default, start the next episode immediately.
+- evolve the matching edge Tool Summary from both successful and failed
+  trajectories; failed attempts never become milestone-node memory.
 
 The package imports BFCL datasets, backend classes, and official state/response
 checkers. It does not modify BFCL source files.
@@ -27,12 +26,12 @@ checkers. It does not modify BFCL source files.
 3. `NO_NEW_MILESTONE` is represented by a self-loop.
 4. Embedding ranks all milestone nodes first. The BFCL state checker then
    validates only the nearest node; a mismatch is not allowed to update edges.
-5. A successful trajectory updates an existing edge only when its Situation
-   Summary has cosine similarity at least `situation_merge`; otherwise a new
-   parallel edge is created.
-6. A failed attempt is stored on the current node. By default it ends the
-   episode; setting `terminate_on_first_failure=false` enables same-turn
-   retries within the cumulative BFCL step limit.
+5. Every trajectory updates its source-to-expected-target edge only when its
+   Situation Summary has cosine similarity at least `situation_merge`;
+   otherwise a new parallel edge is created.
+6. Failed attempts evolve edge-level failure-avoidance knowledge. By default
+   one ends the episode; setting `terminate_on_first_failure=false` enables
+   same-turn retries within the cumulative BFCL step limit.
 7. Every episode resets the BFCL environment and chat state. Only graph memory
    persists.
 

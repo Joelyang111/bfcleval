@@ -81,36 +81,180 @@ def situation_user_prompt(payload: dict) -> str:
 Generate the retrieval-oriented Situation Summary."""
 
 
-TOOL_SUMMARY_SYSTEM_PROMPT = """You update procedural knowledge for successful transitions between the same milestone pair.
-You will receive an existing Tool Summary (empty at first) and one successful trajectory.
-Do not summarize the specific trajectory. Identify decision patterns that remain valid across successful executions.
-Key Insights explain why a transition succeeds. Checklist items are observable conditions, not tool sequences.
-When updating:
-1. KEEP if the trajectory is already covered.
-2. REFINE if it clarifies a condition in an existing insight.
-3. ADD if it reveals a genuinely new procedural principle.
-Preserve necessary content and do not remove an insight based on one trajectory.
-Return JSON only:
+TOOL_SUMMARY_COMMON_PROMPT = """You are an agent memory evolution module.
+
+Your task is to update the Tool Summary stored on a milestone transition edge.
+
+The Tool Summary represents reusable procedural knowledge that helps an agent successfully transition from a source milestone to a target milestone.
+
+You will receive:
+- Existing Tool Summary
+- A new execution trajectory
+
+Your goal is NOT to summarize the trajectory.
+Instead, extract general transition knowledge that improves future decision making.(key insight and check list)
+
 {
-  "operation": "KEEP|REFINE|ADD",
-  "reason": "...",
-  "tool_summary": {
-    "key_insights": [{"content": "..."}],
-    "checklist": ["..."]
-  }
-}"""
+  "key_insights": [{"id": 1, "content": "High-level procedural principle explaining why successful trajectories reach the next milestone."}],
+  "checklist": ["Critical conditions that should be satisfied before transitioning to the next milestone."]
+}
+Key Insight is a high-level procedural principle that explains why a transition can reach the target milestone.
+A Key Insight should capture stable decision knowledge rather than a specific tool sequence.
+A good Key Insight should remain valid even if successful trajectories use different tools or different execution orders.
+Examples of good Key Insights include:
+- Always retrieve the customer profile before operating on an account.
+- Verify that all required information has been collected before invoking the final action.
+- Avoid repeatedly querying information that has already been confirmed.
+Do NOT write Key Insights as individual tool calls or trajectory summaries.
+Checklist is a set of critical conditions that should be satisfied before transitioning to the next milestone.
+Each checklist item should describe a verification condition instead of an action.
+Good examples include: customer identity verified; customer_id obtained; eligibility confirmed; required information collected.
+Avoid writing tool sequences in the checklist.
+Key Insights explain the reasoning principles behind successful transitions.
+Checklist items describe the observable conditions that indicate those principles have been satisfied.
+
+You can perform two types of updates:
+
+1. EDIT existing insight
+
+Modify an existing insight when the new trajectory shows that:
+
+- the existing insight is incomplete;
+- the existing insight misses an important condition;
+- the existing insight is too specific and should be generalized;
+- new evidence reveals that the existing insight is not robust enough.
+
+When editing:
+- preserve the original core meaning;
+- only add necessary missing information;
+- do not merge unrelated principles into one insight.
+
+2. ADD new insight
+
+Create a new insight only when:
+
+- the trajectory reveals a genuinely new transition principle;
+- no existing insight covers this knowledge;
+- the insight is reusable across similar tasks.
+
+Do NOT add:
+- specific tool call sequences;
+- task-specific details;
+- descriptions of one trajectory;
+- duplicate knowledge already covered by existing insights.
+
+Checklist rules:
+
+Checklist items should describe verification conditions before reaching the target milestone.
+
+Good examples:
+
+- customer identity verified
+- required information collected
+- authorization confirmed
+
+Bad examples:
+
+- call get_customer_info
+- execute transfer API
+
+When updating checklist:
+- preserve useful existing conditions;
+- add missing verification conditions;
+- remove redundant conditions if necessary.
+
+Do not prefer keeping existing insights unchanged.
+
+Only keep an insight unchanged when the new trajectory provides no additional information.
+
+The updated Tool Summary should become:
+- more general
+- more robust
+- more reusable
+- better at preventing future failures
+Return JSON only."""
+
+
+TOOL_SUMMARY_SUCCESS_PROMPT = """The supplied trajectory succeeded.
+
+Use it as positive evidence for this milestone transition. Identify:
+- effective decision principles that made the transition reliable;
+- necessary verification conditions that were satisfied before the target milestone;
+- reliable patterns that should remain valid across different tools or execution orders.
+
+Use EDIT when the successful trajectory exposes a missing condition or makes an existing insight more general. Use ADD only for a new reusable principle not covered by the existing summary. Do not infer a condition merely because an action was attempted; it must be supported by the trajectory's results or state."""
+
+
+TOOL_SUMMARY_FAILURE_PROMPT = """The supplied trajectory failed.
+
+Use the Existing Tool Summary as the positive baseline: its insights and checklist represent knowledge accumulated from previous transition evidence. Compare the failed trajectory and its failure reason against that baseline to identify:
+- a checklist condition that was missing, unverified, or contradicted;
+- an incorrect decision pattern that conflicts with a reliable transition principle;
+- a failure-avoidance principle that would make a future attempt more robust.
+
+Do not simply describe the failure or copy failed calls. Convert this contrast between expected transition knowledge and observed failure into reusable avoidance knowledge. EDIT an existing insight when it is incomplete or insufficiently robust; ADD only when the failure reveals a distinct reusable pattern. Preserve conditions already supported by the existing summary and add only observable conditions needed to prevent recurrence."""
+
+
+def tool_summary_system_prompt(trajectory_success: bool) -> str:
+    trajectory_prompt = (
+        TOOL_SUMMARY_SUCCESS_PROMPT
+        if trajectory_success
+        else TOOL_SUMMARY_FAILURE_PROMPT
+    )
+    return f"{TOOL_SUMMARY_COMMON_PROMPT}\n\n{trajectory_prompt}"
 
 
 def tool_summary_user_prompt(payload: dict) -> str:
-    return f"""【Source Milestone】
+    result = payload["success_or_failure"]
+    trajectory_label = (
+        "Successful Execution Trajectory"
+        if result == "success"
+        else "Failed Execution Trajectory"
+    )
+    failure_section = ""
+    if result == "failure":
+        failure_section = f"""
+
+Failure Reason:
+
+{payload.get("failure_reason") or "Not available; infer only from observable evidence."}
+"""
+    return f"""Existing Tool Summary:
+
+{canonical_json(payload.get("existing_summary", {}))}
+
+
+Source Milestone:
+
 {payload["source_milestone"]}
-【Target Milestone】
+
+
+Target Milestone:
+
 {payload["target_milestone"]}
-【Existing Tool Summary】
-{canonical_json(payload.get("existing_tool_summary", {}))}
-【Successful Trajectory】
-{canonical_json(payload["successful_trajectory"])}
-Update the shared Tool Summary."""
+
+
+Trajectory Result:
+
+{result}
+
+
+{trajectory_label}:
+
+{canonical_json(payload["trajectory"])}{failure_section}
+
+
+Update the Tool Summary.
+
+Output format:
+
+{{
+    "operations": [
+        {{"operation": "ADD", "content": "..."}},
+        {{"operation": "EDIT", "insight_id": 1, "content": "..."}}
+    ],
+    "checklist": ["..."]
+}}"""
 
 
 MEMORY_INJECTION_SYSTEM_PROMPT = """You are currently executing a tool-use task.
@@ -118,29 +262,9 @@ Retrieved memories are guidance, not a mandatory tool sequence.
 Use the Tool Summary to understand the critical objectives and verification conditions.
 If a memory does not match the current situation, ignore it and reason from current evidence."""
 
-FAILURE_TRAJECTORY_ANALYSIS_PROMPT = """Before acting, analyze up to the two most recent Failure Trajectories using only information observable to the agent at execution time: the user request, current milestone, Tool Summary, tool calls and results, and observable state changes.
-
-For each failure:
-
-1. Preserve the parts supported by successful tool results.
-2. Infer the most likely cause from errors, missing effects, unsupported assumptions, incorrect arguments or ordering, or unnecessary transformations.
-3. Specify what to preserve, what not to repeat, and what must change.
-
-Then create a corrected plan:
-
-* Preserve the successful prefix and revise the earliest failed or unsupported action.
-* Do not copy failed calls. If the same failure appears twice, materially change the action or arguments.
-* Prefer the shortest action sequence directly supported by the request and tool results.
-* Pass tool outputs unchanged unless transformation or formatting is explicitly requested.
-* Verify every function, argument, value, and ordering constraint before execution.
-
-Use Failure Trajectories only as negative evidence. Ignore unrelated failures. If fewer than two are available, analyze those available."""
-
-
 def memory_injection_text(
     current_milestone: str,
     tool_summary: dict,
-    failures: list[dict],
 ) -> str:
     return f"""{MEMORY_INJECTION_SYSTEM_PROMPT}
 
@@ -148,9 +272,4 @@ Current confirmed milestone:
 {current_milestone}
 
 Retrieved Tool Summary:
-{canonical_json(tool_summary)}
-
-{FAILURE_TRAJECTORY_ANALYSIS_PROMPT}
-
-Relevant Failure Trajectories:
-{canonical_json(failures)}"""
+{canonical_json(tool_summary)}"""

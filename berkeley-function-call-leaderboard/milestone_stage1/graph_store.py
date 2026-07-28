@@ -195,6 +195,7 @@ class GraphStore:
         situation: SituationSummary,
         tool_summary: ToolSummary,
         trajectory_id: str,
+        trajectory_success: bool,
         operation: str,
         reason: str,
     ) -> EdgeMemory:
@@ -217,7 +218,8 @@ class GraphStore:
             situation_summary=situation,
             situation_embedding=self.embedder.embed(situation.retrieval_text()),
             tool_summary=tool_summary,
-            success_trajectory_ids=[trajectory_id],
+            success_trajectory_ids=[trajectory_id] if trajectory_success else [],
+            failure_trajectory_ids=[] if trajectory_success else [trajectory_id],
             support_count=1,
             versions=[version],
         )
@@ -229,11 +231,17 @@ class GraphStore:
         edge: EdgeMemory,
         tool_summary: ToolSummary,
         trajectory_id: str,
+        trajectory_success: bool,
         operation: str,
         reason: str,
     ) -> EdgeMemory:
-        if trajectory_id not in edge.success_trajectory_ids:
-            edge.success_trajectory_ids.append(trajectory_id)
+        trajectory_ids = (
+            edge.success_trajectory_ids
+            if trajectory_success
+            else edge.failure_trajectory_ids
+        )
+        if trajectory_id not in trajectory_ids:
+            trajectory_ids.append(trajectory_id)
             edge.support_count += 1
         edge.tool_summary = tool_summary
         edge.versions.append(
@@ -247,8 +255,8 @@ class GraphStore:
         )
         return edge
 
-    def add_failure(self, node_id: str, failure: FailureTrajectory) -> None:
-        self.data.nodes[node_id].failures.append(failure)
+    def add_failure(self, failure: FailureTrajectory) -> None:
+        self.data.failed_trajectories[failure.trajectory_id] = failure
 
     def add_success(self, success: SuccessTrajectory) -> None:
         self.data.successful_trajectories[success.trajectory_id] = success
@@ -295,9 +303,9 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
     nodes = {}
     for node_id, item in raw.get("nodes", {}).items():
         values = dict(item)
-        values["failures"] = [
-            _failure_from_dict(failure) for failure in values.get("failures", [])
-        ]
+        # Legacy node-local failures are intentionally discarded: failure memory
+        # now belongs to a source->target edge, not to a milestone node.
+        values.pop("failures", None)
         nodes[node_id] = MilestoneNode(**values)
     edges = {
         edge_id: _edge_from_dict(item)
@@ -310,6 +318,10 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
         trajectory_id: _success_from_dict(item)
         for trajectory_id, item in raw.get("successful_trajectories", {}).items()
     }
+    failures = {
+        trajectory_id: _failure_from_dict(item)
+        for trajectory_id, item in raw.get("failed_trajectories", {}).items()
+    }
     return MilestoneGraphData(
         case_id=raw["case_id"],
         embedding_provider=raw["embedding_provider"],
@@ -318,5 +330,6 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
         edges=edges,
         timeline=timeline,
         successful_trajectories=successes,
+        failed_trajectories=failures,
         metadata=raw.get("metadata", {}),
     )

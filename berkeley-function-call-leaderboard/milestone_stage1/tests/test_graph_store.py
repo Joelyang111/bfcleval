@@ -3,7 +3,10 @@ from __future__ import annotations
 import unittest
 
 from milestone_stage1.config import ThresholdConfig
-from milestone_stage1.edge_memory import EdgeMemoryManager
+from milestone_stage1.edge_memory import (
+    EdgeMemoryManager,
+    apply_tool_summary_update,
+)
 from milestone_stage1.embedding import Embedder
 from milestone_stage1.graph_store import GraphStore
 from milestone_stage1.memory_generator import RuleBasedMemoryGenerator
@@ -11,6 +14,7 @@ from milestone_stage1.schemas import (
     NO_NEW_MILESTONE,
     SituationSummary,
     SuccessTrajectory,
+    ToolSummary,
     TurnObservation,
     TurnTimelineEntry,
 )
@@ -125,6 +129,42 @@ class GraphStoreTests(unittest.TestCase):
             different.graph_operation, "CREATE_PARALLEL_EDGE"
         )
         self.assertEqual(len(self.graph.data.edges), 2)
+
+    def test_summary_update_preserves_insights_and_applies_add_edit(self) -> None:
+        existing = ToolSummary(
+            key_insights=[
+                {"id": 1, "content": "Verify identity before changes."},
+                {"id": 2, "content": "Confirm authorization."},
+            ],
+            checklist=["identity verified"],
+        )
+        updated = apply_tool_summary_update(
+            existing,
+            {
+                "operations": [
+                    {
+                        "operation": "EDIT",
+                        "insight_id": 1,
+                        "content": "Verify identity and account scope before changes.",
+                    },
+                    {
+                        "operation": "ADD",
+                        "content": "Avoid committing a transition on unsupported assumptions.",
+                    },
+                ],
+                "checklist": ["identity verified", "authorization confirmed"],
+            },
+        )
+        self.assertEqual(len(updated.key_insights), 3)
+        self.assertEqual(
+            updated.key_insights[0]["content"],
+            "Verify identity and account scope before changes.",
+        )
+        self.assertEqual(updated.key_insights[1]["content"], "Confirm authorization.")
+        self.assertEqual(updated.key_insights[2]["id"], 3)
+        self.assertEqual(
+            updated.checklist, ["identity verified", "authorization confirmed"]
+        )
 
 
 if __name__ == "__main__":
