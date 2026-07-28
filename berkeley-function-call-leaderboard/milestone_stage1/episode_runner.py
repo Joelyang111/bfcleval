@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from copy import deepcopy
 from typing import Any, Callable
 
 from bfcl_eval.constants.default_prompts import MAXIMUM_STEP_LIMIT
@@ -78,10 +79,42 @@ class EpisodeRunner:
                 conversation_history=list(conversation_history),
             )
             situation = self.generator.summarize_situation(pre_observation)
-            edge, _ = self.graph.retrieve_edge(current_node, situation)
+            edge, retrieval_similarity = self.graph.retrieve_edge(
+                current_node, situation
+            )
             gt_outputs = session.execute_gt_turn(turn_index)
             expected_target = timeline.target_node
             selected_edge_id = edge.edge_id if edge is not None else None
+            memory_retrieval = {
+                "enabled": self.config.mode != "baseline",
+                "source_node": current_node,
+                "current_milestone": self.graph.data.nodes[
+                    current_node
+                ].milestone_text,
+                "edge_id": selected_edge_id,
+                "similarity": round(retrieval_similarity, 6),
+                "situation_summary": dataclass_to_dict(situation),
+                "tool_summary": (
+                    dataclass_to_dict(edge.tool_summary)
+                    if edge is not None
+                    else dataclass_to_dict(ToolSummary())
+                ),
+                "failure_trajectory_ids": (
+                    list(edge.failure_trajectory_ids)
+                    if edge is not None
+                    else []
+                ),
+            }
+            memory_update = {
+                "status": (
+                    "not_applicable"
+                    if self.config.mode == "baseline"
+                    else "not_updated"
+                ),
+                "eligible": False,
+                "edge_id": selected_edge_id,
+                "failure_trajectory_ids": [],
+            }
             checkpoint_nodes = {-1: "m0"}
             checkpoint_nodes.update(
                 {
@@ -109,6 +142,13 @@ class EpisodeRunner:
 
             while remaining_query_budget > 0:
                 attempt_state_before = session.model_state()
+                if edge is not None:
+                    memory_retrieval["tool_summary"] = dataclass_to_dict(
+                        edge.tool_summary
+                    )
+                    memory_retrieval["failure_trajectory_ids"] = list(
+                        edge.failure_trajectory_ids
+                    )
                 memory_text = self._build_memory_text(current_node, edge)
                 agent_output = agent.run_turn(
                     prepared,
@@ -219,10 +259,56 @@ class EpisodeRunner:
                             bfcl_validation=validation,
                             source="agent",
                         )
+                        prior_edge, prior_similarity = (
+                            self.graph.find_situation_edge(
+                                current_node,
+                                expected_target,
+                                situation,
+                            )
+                        )
+                        previous_summary = (
+                            dataclass_to_dict(
+                                deepcopy(prior_edge.tool_summary)
+                            )
+                            if prior_edge is not None
+                            else dataclass_to_dict(ToolSummary())
+                        )
                         updated = self.edge_manager.record_success(
                             success, situation
                         )
                         selected_edge_id = updated.edge.edge_id
+                        latest_version = (
+                            updated.edge.versions[-1]
+                            if updated.edge.versions
+                            else None
+                        )
+                        memory_update.update(
+                            {
+                                "status": "updated",
+                                "eligible": True,
+                                "edge_id": updated.edge.edge_id,
+                                "graph_operation": (
+                                    updated.graph_operation
+                                ),
+                                "summary_operation": (
+                                    updated.summary_operation
+                                ),
+                                "situation_similarity": round(
+                                    prior_similarity, 6
+                                ),
+                                "trajectory_id": success.trajectory_id,
+                                "trajectory_outcome": "success",
+                                "reason": (
+                                    latest_version.reason
+                                    if latest_version is not None
+                                    else ""
+                                ),
+                                "tool_summary_before": previous_summary,
+                                "tool_summary_after": dataclass_to_dict(
+                                    updated.edge.tool_summary
+                                ),
+                            }
+                        )
                     break
 
                 step_limit_reached = remaining_query_budget == 0
@@ -250,10 +336,60 @@ class EpisodeRunner:
                     step_limit_reached=step_limit_reached,
                 )
                 if self.config.mode == "full":
+                    prior_edge, prior_similarity = (
+                        self.graph.find_situation_edge(
+                            current_node,
+                            expected_target,
+                            situation,
+                        )
+                    )
+                    previous_summary = (
+                        dataclass_to_dict(
+                            deepcopy(prior_edge.tool_summary)
+                        )
+                        if prior_edge is not None
+                        else dataclass_to_dict(ToolSummary())
+                    )
                     updated = self.edge_manager.record_failure(
                         failure, situation
                     )
                     selected_edge_id = updated.edge.edge_id
+                    latest_version = (
+                        updated.edge.versions[-1]
+                        if updated.edge.versions
+                        else None
+                    )
+                    memory_update.update(
+                        {
+                            "status": "updated",
+                            "eligible": True,
+                            "edge_id": updated.edge.edge_id,
+                            "graph_operation": updated.graph_operation,
+                            "summary_operation": (
+                                updated.summary_operation
+                            ),
+                            "situation_similarity": round(
+                                prior_similarity, 6
+                            ),
+                            "trajectory_id": failure.trajectory_id,
+                            "trajectory_outcome": "failure",
+                            "reason": (
+                                latest_version.reason
+                                if latest_version is not None
+                                else ""
+                            ),
+                            "tool_summary_before": previous_summary,
+                            "tool_summary_after": dataclass_to_dict(
+                                updated.edge.tool_summary
+                            ),
+                            "failure_trajectory_ids": [
+                                *memory_update[
+                                    "failure_trajectory_ids"
+                                ],
+                                failure.trajectory_id,
+                            ],
+                        }
+                    )
 
                 attempt_index += 1
                 if (
@@ -283,6 +419,8 @@ class EpisodeRunner:
                     query_steps=total_query_budget
                     - remaining_query_budget,
                     step_limit_reached=step_limit_reached,
+                    memory_retrieval=memory_retrieval,
+                    memory_update=memory_update,
                 )
             )
             conversation_history.extend(prepared.messages)

@@ -94,6 +94,11 @@ class BFCLIntegrationTests(unittest.TestCase):
             sum(len(edge.versions) for edge in graph.data.edges.values()),
             initial_versions,
         )
+        self.assertTrue(episodes[0].turns[0].memory_retrieval["enabled"])
+        self.assertEqual(
+            episodes[0].turns[0].memory_update["status"],
+            "updated",
+        )
         self.assertFalse(graph.data.failed_trajectories)
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -125,6 +130,16 @@ class BFCLIntegrationTests(unittest.TestCase):
         self.assertIn("failure_0_0_attempt_0", edge.failure_trajectory_ids)
         self.assertEqual(episode.turns[0].attempt_count, 1)
         self.assertFalse(episode.turns[0].step_limit_reached)
+        self.assertEqual(
+            episode.turns[0].memory_update["trajectory_outcome"],
+            "failure",
+        )
+        self.assertIn(
+            "failure_0_0_attempt_0",
+            episode.turns[0].memory_update[
+                "failure_trajectory_ids"
+            ],
+        )
 
     def test_failed_attempt_updates_edge_and_same_turn_can_recover(
         self,
@@ -146,6 +161,12 @@ class BFCLIntegrationTests(unittest.TestCase):
         self.assertEqual(episode.turns[0].attempt_count, 2)
         self.assertEqual(len(graph.data.failed_trajectories), 1)
         self.assertIn("transition prerequisites verified", agent.memory_texts[1] or "")
+        self.assertIn(
+            "failure_0_0_attempt_0",
+            episode.turns[0].memory_retrieval[
+                "failure_trajectory_ids"
+            ],
+        )
 
     def test_sensitive_state_is_redacted(self) -> None:
         value = redact(

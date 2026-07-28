@@ -220,6 +220,8 @@ class EpisodeTurnResult:
     attempt_count: int = 1
     query_steps: int = 0
     step_limit_reached: bool = False
+    memory_retrieval: dict[str, Any] = field(default_factory=dict)
+    memory_update: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
