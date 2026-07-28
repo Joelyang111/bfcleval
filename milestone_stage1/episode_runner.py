@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import time
+from typing import Any, Callable
+
+from bfcl_eval.constants.default_prompts import MAXIMUM_STEP_LIMIT
+
+from .agents import AgentPolicy, build_agent
+from .bfcl_adapter import BFCLCase, BFCLSession
+from .config import ExperimentConfig
+from .edge_memory import EdgeMemoryManager
+from .graph_store import GraphStore
+from .memory_generator import MemoryGenerator
+from .prompts import memory_injection_text
+from .schemas import (
+    EpisodeResult,
+    EpisodeTurnResult,
+    FailureTrajectory,
+    NO_NEW_MILESTONE,
+    SuccessTrajectory,
+    ToolSummary,
+    TurnObservation,
+    dataclass_to_dict,
+)
+
+
+class EpisodeRunner:
+    def __init__(
+        self,
+        case: BFCLCase,
+        graph: GraphStore,
+        generator: MemoryGenerator,
+        config: ExperimentConfig,
+        agent_factory: Callable[[BFCLCase], AgentPolicy] | None = None,
+    ):
+        if config.mode not in {"baseline", "milestone_only", "full"}:
+            raise ValueError(
+                "Experiment mode must be baseline, milestone_only, or full."
+            )
+        self.case = case
+        self.graph = graph
+        self.generator = generator
+        self.config = config
+        self.edge_manager = EdgeMemoryManager(graph, generator)
+        self.agent_factory = agent_factory or (
+            lambda case: build_agent(case, config.agent)
+        )
+
+    def run_many(self, episodes: int | None = None) -> list[EpisodeResult]:
+        count = self.config.episodes if episodes is None else episodes
+        return [self.run_episode(index) for index in range(count)]
+
+    def run_episode(self, episode_index: int) -> EpisodeResult:
+        started = time.time()
+        session = BFCLSession(self.case)
+        agent = self.agent_factory(self.case)
+        current_node = "m0"
+        milestone_texts = [self.graph.data.nodes[current_node].milestone_text]
+        conversation_history: list[dict[str, Any]] = []
+        turn_results: list[EpisodeTurnResult] = []
+        first_failure: int | None = None
+
+        for turn_index, timeline in enumerate(self.graph.data.timeline):
+            if timeline.source_node != current_node:
+                first_failure = turn_index
+                break
+            prepared = session.prepare_turn(turn_index)
+            turn_state_before = session.model_state()
+            pre_observation = TurnObservation(
+                turn_index=turn_index,
+                current_query=prepared.messages,
+                previous_milestones=list(milestone_texts),
+                state_before=turn_state_before,
+                state_after=turn_state_before,
+                tool_calls=[],
+                tool_results=[],
+                available_functions=prepared.available_function_names,
+                conversation_history=list(conversation_history),
+            )
+            situation = self.generator.summarize_situation(pre_observation)
+            edge, _ = self.graph.retrieve_edge(current_node, situation)
+            gt_outputs = session.execute_gt_turn(turn_index)
+            expected_target = timeline.target_node
+            selected_edge_id = edge.edge_id if edge is not None else None
+            checkpoint_nodes = {-1: "m0"}
+            checkpoint_nodes.update(
+                {
+                    item.turn_index: item.target_node
+                    for item in self.graph.data.timeline
+                }
+            )
+            total_query_budget = (
+                min(
+                    max(0, self.config.agent.max_steps_per_turn),
+                    MAXIMUM_STEP_LIMIT,
+                )
+                + 1
+            )
+            remaining_query_budget = total_query_budget
+            cumulative_calls: list[list[str]] = []
+            cumulative_results: list[list[str]] = []
+            cumulative_raw: list[Any] = []
+            total_input_tokens = 0
+            total_output_tokens = 0
+            total_latency = 0.0
+            attempt_index = 0
+            turn_success = False
+            step_limit_reached = False
+
+            while remaining_query_budget > 0:
+                attempt_state_before = session.model_state()
+                memory_text = self._build_memory_text(current_node, edge)
+                agent_output = agent.run_turn(
+                    prepared,
+                    memory_text,
+                    session.execute_model_step,
+                    max_query_steps=remaining_query_budget,
+                    continuation=attempt_index > 0,
+                )
+                used_query_steps = max(
+                    1,
+                    agent_output.query_steps
+                    or len(agent_output.raw_responses),
+                )
+                used_query_steps = min(
+                    remaining_query_budget, used_query_steps
+                )
+                remaining_query_budget -= used_query_steps
+                cumulative_calls.extend(agent_output.call_steps)
+                cumulative_results.extend(agent_output.result_steps)
+                cumulative_raw.extend(agent_output.raw_responses)
+                total_input_tokens += agent_output.input_tokens
+                total_output_tokens += agent_output.output_tokens
+                total_latency += agent_output.query_latency_seconds
+
+                validation = session.validate_turn(
+                    turn_index,
+                    cumulative_calls,
+                    cumulative_results,
+                    gt_outputs,
+                )
+                state_after = session.model_state()
+                attempt_observation = TurnObservation(
+                    turn_index=turn_index,
+                    current_query=prepared.messages,
+                    previous_milestones=list(milestone_texts),
+                    state_before=attempt_state_before,
+                    state_after=state_after,
+                    tool_calls=agent_output.call_steps,
+                    tool_results=agent_output.result_steps,
+                    available_functions=prepared.available_function_names,
+                    conversation_history=list(conversation_history),
+                )
+                milestone_text = self.generator.extract_milestone(
+                    attempt_observation
+                ).strip()
+
+                gt_candidates = session.matching_gt_nodes(
+                    checkpoint_nodes
+                )
+                match = self.graph.match_milestone_gt_first(
+                    current_node,
+                    milestone_text,
+                    gt_candidates,
+                )
+                matched_expected = (
+                    match.matched_node == expected_target
+                )
+                turn_success = bool(validation.get("valid"))
+
+                if turn_success:
+                    session.commit_model_turn(cumulative_results)
+                    cumulative_observation = TurnObservation(
+                        turn_index=turn_index,
+                        current_query=prepared.messages,
+                        previous_milestones=list(milestone_texts),
+                        state_before=turn_state_before,
+                        state_after=state_after,
+                        tool_calls=list(cumulative_calls),
+                        tool_results=list(cumulative_results),
+                        available_functions=(
+                            prepared.available_function_names
+                        ),
+                        conversation_history=list(conversation_history),
+                    )
+                    if (
+                        self.config.mode == "full"
+                        and matched_expected
+                        and (
+                            timeline.transition_type == "self_loop"
+                            or match.update_eligible
+                        )
+                    ):
+                        success = SuccessTrajectory(
+                            trajectory_id=(
+                                f"episode_{episode_index}_turn_{turn_index}"
+                            ),
+                            episode_index=episode_index,
+                            turn_index=turn_index,
+                            source_node=current_node,
+                            target_node=expected_target,
+                            observation=cumulative_observation,
+                            milestone_text=milestone_text,
+                            match_score=match.best_score,
+                            match_margin=match.margin,
+                            bfcl_validation=validation,
+                            source="agent",
+                        )
+                        updated = self.edge_manager.record_success(
+                            success, situation
+                        )
+                        selected_edge_id = updated.edge.edge_id
+                    break
+
+                step_limit_reached = remaining_query_budget == 0
+                failure = FailureTrajectory(
+                    trajectory_id=(
+                        f"failure_{episode_index}_{turn_index}_"
+                        f"attempt_{attempt_index}"
+                    ),
+                    episode_index=episode_index,
+                    turn_index=turn_index,
+                    source_node=current_node,
+                    current_query=prepared.messages,
+                    tool_calls=agent_output.call_steps,
+                    tool_results=agent_output.result_steps,
+                    raw_responses=agent_output.raw_responses,
+                    milestone_text=milestone_text,
+                    match_result=match.result,
+                    match_scores=match.scores,
+                    bfcl_validation=validation,
+                    attempt_index=attempt_index,
+                    state_before=attempt_state_before,
+                    state_after=state_after,
+                    query_steps=used_query_steps,
+                    step_limit_reached=step_limit_reached,
+                )
+                if self.config.mode == "full":
+                    self.graph.add_failure(current_node, failure)
+
+                attempt_index += 1
+                if (
+                    self.config.terminate_on_first_failure
+                    or step_limit_reached
+                ):
+                    break
+
+            turn_results.append(
+                EpisodeTurnResult(
+                    turn_index=turn_index,
+                    source_node=current_node,
+                    expected_target=expected_target,
+                    matched_target=match.matched_node,
+                    success=turn_success,
+                    match=match,
+                    bfcl_validation=validation,
+                    edge_id=selected_edge_id,
+                    tool_calls=cumulative_calls,
+                    tool_results=cumulative_results,
+                    raw_responses=cumulative_raw,
+                    milestone_text=milestone_text,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    query_latency_seconds=round(total_latency, 6),
+                    attempt_count=attempt_index + int(turn_success),
+                    query_steps=total_query_budget
+                    - remaining_query_budget,
+                    step_limit_reached=step_limit_reached,
+                )
+            )
+            conversation_history.extend(prepared.messages)
+            conversation_history.append(
+                {
+                    "role": "assistant",
+                    "tool_calls": cumulative_calls,
+                    "tool_results": cumulative_results,
+                }
+            )
+
+            if not turn_success:
+                first_failure = turn_index
+                break
+            else:
+                # BFCL is authoritative for task success and graph position.
+                # A milestone mismatch only blocks edge learning.
+                current_node = expected_target
+                if milestone_text != NO_NEW_MILESTONE:
+                    milestone_texts.append(
+                        self.graph.data.nodes[current_node].milestone_text
+                    )
+
+        success = (
+            first_failure is None
+            and len(turn_results) == len(self.graph.data.timeline)
+            and all(item.success for item in turn_results)
+        )
+        return EpisodeResult(
+            episode_index=episode_index,
+            mode=self.config.mode,
+            success=success,
+            completed_turns=sum(item.success for item in turn_results),
+            first_failure_turn=first_failure,
+            turns=turn_results,
+            elapsed_seconds=round(time.time() - started, 6),
+        )
+
+    def _build_memory_text(self, current_node: str, edge: Any) -> str | None:
+        if self.config.mode == "baseline":
+            return None
+        node = self.graph.data.nodes[current_node]
+        if self.config.mode == "milestone_only":
+            return memory_injection_text(
+                current_milestone=node.milestone_text,
+                tool_summary=dataclass_to_dict(ToolSummary()),
+                failures=[],
+            )
+        failures = node.failures[
+            -self.config.failure_memories_per_prompt :
+        ]
+        summary = edge.tool_summary if edge is not None else ToolSummary()
+        return memory_injection_text(
+            current_milestone=node.milestone_text,
+            tool_summary=dataclass_to_dict(summary),
+            failures=[dataclass_to_dict(item) for item in failures],
+        )
