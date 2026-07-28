@@ -155,14 +155,27 @@ class EpisodeRunner:
                     attempt_observation
                 ).strip()
 
-                gt_candidates = session.matching_gt_nodes(
-                    checkpoint_nodes
-                )
-                match = self.graph.match_milestone_gt_first(
+                match = self.graph.rank_milestones_by_embedding(
                     current_node,
                     milestone_text,
-                    gt_candidates,
                 )
+                embedding_match = match.matched_node
+                state_matches = bool(
+                    embedding_match
+                    and session.gt_node_state_matches(
+                        embedding_match,
+                        checkpoint_nodes,
+                    )
+                )
+                match.selection_basis = "embedding_then_bfcl_gt_state"
+                if state_matches:
+                    match.result = "EMBEDDING_NEAREST_STATE_MATCH"
+                    match.gt_candidates = [embedding_match]
+                else:
+                    match.result = "EMBEDDING_NEAREST_STATE_MISMATCH"
+                    match.matched_node = None
+                    match.update_eligible = False
+                    match.gt_candidates = []
                 matched_expected = (
                     match.matched_node == expected_target
                 )

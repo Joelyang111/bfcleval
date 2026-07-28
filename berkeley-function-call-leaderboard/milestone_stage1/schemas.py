@@ -186,7 +186,7 @@ class MilestoneMatch:
     margin: float
     update_eligible: bool = False
     gt_candidates: list[str] = field(default_factory=list)
-    selection_basis: str = "bfcl_gt_state"
+    selection_basis: str = "embedding_then_bfcl_gt_state"
 
 
 @dataclass

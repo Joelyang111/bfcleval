@@ -63,7 +63,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-如果需要本地 sentence-transformers embedding，额外安装：
+默认 embedding 使用本地 sentence-transformers 模型；如果没有通过项目依赖安装，请执行：
 
 ```bash
 python3 -m pip install sentence-transformers
@@ -88,7 +88,7 @@ OK
 这些测试不调用真实模型 API，主要检查：
 
 - GT milestone 图构建；
-- BFCL GT-first 状态匹配；
+- Embedding-first milestone 定位及 BFCL 状态验证；
 - 多个等价状态节点的 embedding 消歧；
 - 自环节点；
 - 相同情景更新边和不同情景新增平行边；
@@ -108,11 +108,13 @@ milestone_stage1/config.example.json
 
 ```text
 generator.provider = openai_compatible
-embedding.provider = hash
+embedding.provider = sentence_transformers
+embedding.model = all-MiniLM-L6-v2
 agent.provider = gt
 ```
 
-默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary。
+默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary，并使用本地
+`all-MiniLM-L6-v2` 生成 384 维归一化 embedding。
 
 主要参数：
 
@@ -343,10 +345,13 @@ python3 -m milestone_stage1.cli \
     ↓
 BFCL 官方 state/response checker
     ↓
-用 state_checker 查找状态相同的 GT milestone
-    ├── 1 个：直接选择
-    ├── 多个：embedding 最高者
-    └── 0 个：NO_GT_STATE_MATCH
+online milestone 与全部节点计算 embedding cosine
+    ↓
+选择 embedding Top-1 milestone
+    ↓
+用 state_checker 验证该 Top-1 节点
+    ├── 状态一致：接受该 milestone
+    └── 状态不一致：EMBEDDING_NEAREST_STATE_MISMATCH
     ↓
 BFCL 是否成功？
     ├── 成功：进入下一 turn；milestone 选对时才允许更新边
@@ -449,10 +454,12 @@ CLI 为防止覆盖实验结果，会拒绝已有目录。更换名称：
 
 允许更新边 =
     BFCL checker 通过
-    且 GT-first milestone 最终选择 expected target
+    且 embedding Top-1 通过状态验证
+    且该 milestone 是 expected target
 ```
 
-多个 GT 节点状态相同时，如果 embedding 选择了错误节点，本轮仍计为任务成功，但不会更新错误边。
+如果 embedding Top-1 状态不一致或不是 expected target，本轮仍可计为 BFCL
+任务成功，但不会更新边，也不会回退检查 Top-2。
 
 ## 14. 推荐的正式实验顺序
 

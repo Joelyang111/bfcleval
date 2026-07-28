@@ -100,46 +100,23 @@ class GraphStore:
             raise ValueError("Timeline entries must be added in turn order.")
         self.data.timeline.append(entry)
 
-    def match_milestone_gt_first(
+    def rank_milestones_by_embedding(
         self,
         current_node: str,
         milestone_text: str,
-        gt_candidate_ids: list[str],
     ) -> MilestoneMatch:
-        """Select only among nodes accepted by the BFCL state checker.
+        """Select the nearest milestone before any GT state validation."""
 
-        GT state equality is the hard filter. Embedding is used only when
-        multiple graph nodes represent the same validated BFCL state.
-        """
-
-        candidates = [
-            node_id
-            for node_id in dict.fromkeys(gt_candidate_ids)
-            if node_id in self.data.nodes
-        ]
-        if not candidates:
+        if not self.data.nodes:
             return MilestoneMatch(
-                result="NO_GT_STATE_MATCH",
+                result="NO_MILESTONE_NODES",
                 matched_node=None,
                 scores={},
                 best_score=0.0,
                 margin=0.0,
                 update_eligible=False,
                 gt_candidates=[],
-                selection_basis="bfcl_gt_state",
-            )
-
-        if len(candidates) == 1:
-            matched = candidates[0]
-            return MilestoneMatch(
-                result="GT_SINGLE_MATCH",
-                matched_node=matched,
-                scores={matched: 1.0},
-                best_score=1.0,
-                margin=1.0,
-                update_eligible=matched != current_node,
-                gt_candidates=candidates,
-                selection_basis="bfcl_gt_state",
+                selection_basis="embedding",
             )
 
         comparison_text = (
@@ -152,22 +129,22 @@ class GraphStore:
             node_id: cosine_similarity(
                 online_embedding, self.data.nodes[node_id].embedding
             )
-            for node_id in candidates
+            for node_id in self.data.nodes
         }
         ordered = sorted(
             scores.items(), key=lambda item: item[1], reverse=True
         )
         matched, best_score = ordered[0]
-        second_score = ordered[1][1]
+        second_score = ordered[1][1] if len(ordered) > 1 else 0.0
         return MilestoneMatch(
-            result="GT_MULTI_MATCH_EMBEDDING",
+            result="EMBEDDING_NEAREST",
             matched_node=matched,
             scores=scores,
             best_score=best_score,
             margin=best_score - second_score,
             update_eligible=matched != current_node,
-            gt_candidates=candidates,
-            selection_basis="bfcl_gt_state_then_embedding",
+            gt_candidates=[],
+            selection_basis="embedding",
         )
 
     def retrieve_edge(

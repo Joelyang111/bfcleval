@@ -10,8 +10,8 @@ This package implements the stage-1 experiment described in the project notes:
 - store a Situation Summary and Tool Summary on each edge;
 - permit parallel edges between the same node pair when their situations differ;
 - run the same case repeatedly while keeping graph memory between episodes;
-- filter milestone candidates with the official BFCL state checker, then use
-  embedding only to disambiguate multiple state-equivalent nodes;
+- select the nearest milestone by embedding, then validate that selected
+  node with the official BFCL state checker;
 - update an edge only after BFCL turn validation and correct graph selection;
 - store each failed attempt on the last confirmed milestone node and, by
   default, start the next episode immediately.
@@ -25,8 +25,8 @@ checkers. It does not modify BFCL source files.
    validation. Online milestone extraction receives the agent's actual calls.
 2. Milestones are generated once per user turn, not per tool step.
 3. `NO_NEW_MILESTONE` is represented by a self-loop.
-4. BFCL GT state equality is the hard milestone filter. Embedding never admits
-   a node rejected by the BFCL state checker.
+4. Embedding ranks all milestone nodes first. The BFCL state checker then
+   validates only the nearest node; a mismatch is not allowed to update edges.
 5. A successful trajectory updates an existing edge only when its Situation
    Summary has cosine similarity at least `situation_merge`; otherwise a new
    parallel edge is created.
@@ -41,7 +41,8 @@ checkers. It does not modify BFCL source files.
 The default memory generator uses an OpenAI-compatible LLM:
 
 - `generator.provider=openai_compatible`
-- `embedding.provider=hash`
+- `embedding.provider=sentence_transformers`
+- `embedding.model=all-MiniLM-L6-v2`
 - `agent.provider=gt`
 
 Real experiments should use semantic providers:
@@ -68,8 +69,8 @@ Real experiments should use semantic providers:
 }
 ```
 
-`sentence_transformers` is also supported as an optional local embedding
-provider.
+The default embedding model runs locally and produces normalized
+384-dimensional vectors.
 
 ## Build the ground-truth graph
 

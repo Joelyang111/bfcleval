@@ -19,11 +19,11 @@
     "max_retries": 3
   },
   "embedding": {
-    "provider": "hash",
-    "model": "sha256-feature-hash-512",
+    "provider": "sentence_transformers",
+    "model": "all-MiniLM-L6-v2",
     "base_url": "https://zjuapi.com/v1",
     "api_key_env": "OPENAI_API_KEY",
-    "dimensions": 512,
+    "dimensions": 384,
     "timeout_seconds": 120
   },
   "agent": {

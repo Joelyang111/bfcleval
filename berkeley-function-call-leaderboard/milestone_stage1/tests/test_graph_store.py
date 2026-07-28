@@ -61,32 +61,22 @@ class GraphStoreTests(unittest.TestCase):
             TurnTimelineEntry(1, "m1", "m2", "advance", [])
         )
 
-    def test_gt_first_filters_before_embedding_and_disambiguates_ties(
+    def test_embedding_ranks_all_nodes_before_state_validation(
         self,
     ) -> None:
-        single = self.graph.match_milestone_gt_first(
-            "m0", "text unlike every node", ["m1"]
+        near_m2 = self.graph.rank_milestones_by_embedding(
+            "m0", "near-m2"
         )
-        self.assertEqual(single.matched_node, "m1")
-        self.assertEqual(single.selection_basis, "bfcl_gt_state")
-
-        multiple = self.graph.match_milestone_gt_first(
-            "m0", "near-m2", ["m1", "m2"]
-        )
-        self.assertEqual(multiple.matched_node, "m2")
-        self.assertEqual(
-            multiple.selection_basis,
-            "bfcl_gt_state_then_embedding",
+        self.assertEqual(near_m2.matched_node, "m2")
+        self.assertEqual(near_m2.result, "EMBEDDING_NEAREST")
+        self.assertEqual(near_m2.selection_basis, "embedding")
+        self.assertGreater(
+            near_m2.scores["m2"],
+            near_m2.scores["m1"],
         )
 
-        none = self.graph.match_milestone_gt_first(
-            "m0", "near-m1", []
-        )
-        self.assertEqual(none.result, "NO_GT_STATE_MATCH")
-        self.assertIsNone(none.matched_node)
-
-        no_new = self.graph.match_milestone_gt_first(
-            "m0", NO_NEW_MILESTONE, ["m0", "m1"]
+        no_new = self.graph.rank_milestones_by_embedding(
+            "m0", NO_NEW_MILESTONE
         )
         self.assertEqual(no_new.matched_node, "m0")
 

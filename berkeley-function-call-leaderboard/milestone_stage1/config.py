@@ -28,11 +28,11 @@ class GeneratorConfig:
 
 @dataclass
 class EmbeddingConfig:
-    provider: str = "hash"
-    model: str = "text-embedding-3-small"
+    provider: str = "sentence_transformers"
+    model: str = "all-MiniLM-L6-v2"
     base_url: str = "https://api.openai.com/v1"
     api_key_env: str = "OPENAI_API_KEY"
-    dimensions: int = 512
+    dimensions: int = 384
     timeout_seconds: int = 120
 
 

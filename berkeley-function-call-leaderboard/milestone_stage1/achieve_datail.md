@@ -230,39 +230,35 @@ online milestone 表达的是模型实际完成了什么，不能使用 GT 工�
 
 ---
 
-## 8. 先进行 BFCL GT 状态验证，再使用 embedding 消歧
+## 8. 先使用 embedding 定位，再验证 BFCL GT 状态
 
-online milestone 不再直接与固定的 `mi`、`mi+1`、`mi+2` 做阈值匹配。
+online milestone 首先与图中全部 milestone 节点计算 embedding cosine，
+选择相似度最高的 Top-1 节点。随后只使用 BFCL 官方 `state_checker`
+验证这个节点对应的环境状态。
 
 新的选择顺序为：
 
-1. 使用 BFCL 官方 `state_checker`，将模型当前真实环境状态与已经建立的各个 GT milestone 状态比较。
-2. 删除所有未通过 BFCL 状态验证的节点。
-3. 如果没有状态相同的节点，返回 `NO_GT_STATE_MATCH`。
-4. 如果只有一个状态相同节点，直接选择该节点，不使用 embedding 阈值。
-5. 如果存在多个状态相同节点，才计算 online milestone 与这些节点的 embedding，相似度最高者胜出。
+1. 对 online milestone 生成 embedding。
+2. 与全部 milestone node embedding 计算 cosine similarity。
+3. 选择相似度最高的 Top-1 milestone。
+4. 使用 `state_checker` 比较模型当前状态与该节点的 GT checkpoint。
+5. 状态一致则接受；状态不一致则返回
+   `EMBEDDING_NEAREST_STATE_MISMATCH`，不回退检查 Top-2。
 
 ```text
-模型当前真实状态
+online milestone
+    ↓
+embedding + cosine
+    ↓
+全图 Top-1 milestone
     ↓
 BFCL state_checker
-    ↓
-GT 状态相同节点集合
-    ├── 0 个：NO_GT_STATE_MATCH
-    ├── 1 个：直接选择
-    └── 多个：embedding 最高者
+    ├── 状态一致：接受
+    └── 状态不一致：定位失败
 ```
 
-多个 milestone 可能具有相同 BFCL 状态，例如：
-
-- 自环前后状态没有改变；
-- 不同 turn 只产生了响应，没有改变持久环境；
-- stateless function 场景；
-- 不同语义阶段恰好对应相同的可观察状态。
-
-在这些情况下，embedding 只负责在 BFCL 已经认可的等价状态中进行语义消歧。Embedding 不能把 BFCL checker 判定为不同状态的节点加入候选集合。
-
-原有的 `stay_absolute`、`next_absolute`、`skip_absolute`、`update_absolute` 和相应 margin 已从当前配置删除。现在只保留 Situation Summary 检索与边合并所需的相似度参数。
+Embedding 负责提出候选，state checker 只负责验证该候选。任务成功率仍由
+BFCL turn validation 独立决定；milestone 定位失败只会阻止图导航和边更新。
 
 ---
 
@@ -290,14 +286,15 @@ milestone 匹配结果只决定：
 
 ---
 
-## 10. 没有 GT 状态相同 milestone 时的处理
+## 10. Embedding Top-1 状态验证失败时的处理
 
-“没有匹配到”现在只表示：模型当前状态与所有已建立 GT milestone 状态均不相同。
+“没有匹配到”表示 embedding 选出的 Top-1 milestone 没有通过 BFCL
+状态验证。系统不会继续检查 Top-2。
 
 此时匹配结果记为：
 
 ```text
-NO_GT_STATE_MATCH
+EMBEDDING_NEAREST_STATE_MISMATCH
 matched_node = null
 ```
 
@@ -362,7 +359,7 @@ matched_node = null
 | 成功 | 正确匹配 | 成功 | 前进到 GT target | 满足更新阈值时允许 |
 | 成功 | 无匹配/错误选择 | 成功 | teacher-sync 到 GT target | 不允许 |
 | 失败 | 匹配到某个 GT 状态 | 当前尝试失败 | 保持最后确认节点并重试 | 不允许 |
-| 失败 | `NO_GT_STATE_MATCH` | 当前尝试失败 | 保持最后确认节点并重试 | 不允许 |
+| 失败 | `EMBEDDING_NEAREST_STATE_MISMATCH` | 当前尝试失败 | 保持最后确认节点并重试 | 不允许 |
 
 ---
 
@@ -373,7 +370,8 @@ matched_node = null
 1. BFCL 官方 checker 通过；
 2. milestone 正确匹配 expected target；
 
-BFCL 状态验证已经成为硬门槛，因此不再使用原有的 `update_absolute` 和 `update_margin`。如果多个 GT 状态相同节点经 embedding 消歧后选错 expected target，则本轮仍算 BFCL 成功，但不更新边。
+Embedding Top-1 必须通过 BFCL 状态验证且等于 expected target。若 Top-1
+状态不一致或选错节点，本轮仍可算 BFCL 成功，但不更新边。
 
 满足这些条件后，比较新 Situation Summary 与同 source、target 已有边的 Situation Summary。
 
@@ -460,7 +458,7 @@ m0
 - 滚动正确率；
 - 首次失败发生在哪一轮；
 - milestone 正确匹配率；
-- `NO_GT_STATE_MATCH` 比例；
+- `EMBEDDING_NEAREST_STATE_MISMATCH` 比例；
 - milestone 错误匹配率；
 - teacher-sync 次数；
 - 每个 turn 的尝试次数；
@@ -474,7 +472,8 @@ m0
 - token 使用量；
 - 推理延迟。
 
-其中 BFCL 正确率是主要任务指标；milestone 匹配率和 `NO_GT_STATE_MATCH` 比例是导航模块指标，二者应分别报告。
+其中 BFCL 正确率是主要任务指标；milestone 匹配率和
+`EMBEDDING_NEAREST_STATE_MISMATCH` 比例是导航模块指标，二者应分别报告。
 
 ---
 
@@ -511,12 +510,13 @@ BFCL GT 回放
     ↓
 agent 执行当前 user turn
     ↓
-先执行 BFCL 官方 state/response 验证
+执行 BFCL 官方 turn validation，独立计算任务成功
     ↓
-使用 state_checker 找到状态相同的 GT milestone
-    ├── 一个：直接选择
-    ├── 多个：用 online milestone embedding 取最高者
-    └── 没有：NO_GT_STATE_MATCH
+online milestone 与全图节点计算 embedding cosine
+    ↓
+选择 Top-1 milestone，并用 state_checker 验证该节点
+    ├── 状态一致：接受
+    └── 状态不一致：EMBEDDING_NEAREST_STATE_MISMATCH
     ↓
 BFCL turn 是否成功？
     ├── 成功：

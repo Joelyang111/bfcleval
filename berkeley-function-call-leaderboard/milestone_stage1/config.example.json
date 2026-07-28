@@ -19,11 +19,11 @@
     "max_retries": 3
   },
   "embedding": {
-    "provider": "hash",
-    "model": "text-embedding-3-small",
+    "provider": "sentence_transformers",
+    "model": "all-MiniLM-L6-v2",
     "base_url": "https://api.openai.com/v1",
     "api_key_env": "OPENAI_API_KEY",
-    "dimensions": 512,
+    "dimensions": 384,
     "timeout_seconds": 120
   },
   "agent": {
