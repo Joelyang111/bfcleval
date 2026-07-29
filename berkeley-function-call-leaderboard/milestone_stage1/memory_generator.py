@@ -12,14 +12,17 @@ from .prompts import (
     SITUATION_SYSTEM_PROMPT,
     milestone_user_prompt,
     situation_user_prompt,
-    tool_summary_system_prompt,
-    tool_summary_user_prompt,
+    tool_summary_merger_system_prompt,
+    tool_summary_merger_user_prompt,
+    trajectory_writer_system_prompt,
+    trajectory_writer_user_prompt,
 )
 from .schemas import NO_NEW_MILESTONE, SituationSummary, ToolSummary, TurnObservation
 from .utils import (
     canonical_json,
     parse_json_object,
-    parse_tool_summary_update_xml,
+    parse_tool_summary_merge_xml,
+    parse_trajectory_summary_xml,
 )
 
 
@@ -38,16 +41,24 @@ class MemoryGenerator(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def update_tool_summary(
+    def write_trajectory_summary(
         self,
-        existing_summary: ToolSummary,
         trajectory: dict[str, Any],
         trajectory_success: bool,
         failure_reason: str | None = None,
+        reference_successful_trajectory: dict[str, Any] | None = None,
         *,
-        source_milestone: str = "",
-        target_milestone: str = "",
-        ground_truth_trajectory: dict[str, Any] | None = None,
+        source_milestone: str,
+        target_milestone: str,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def merge_tool_summary(
+        self,
+        trajectory_summary: dict[str, Any],
+        all_tool_summaries: list[dict[str, Any]],
+        target_edge_id: str,
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -143,79 +154,60 @@ class PromptMemoryGenerator(MemoryGenerator):
                 )
         return SituationSummary.from_dict(parsed)
 
-    def update_tool_summary(
+    def write_trajectory_summary(
         self,
-        existing_summary: ToolSummary,
         trajectory: dict[str, Any],
         trajectory_success: bool,
         failure_reason: str | None = None,
+        reference_successful_trajectory: dict[str, Any] | None = None,
         *,
-        source_milestone: str = "",
-        target_milestone: str = "",
-        ground_truth_trajectory: dict[str, Any] | None = None,
+        source_milestone: str,
+        target_milestone: str,
     ) -> dict[str, Any]:
-        if not trajectory_success and ground_truth_trajectory is None:
+        if not trajectory_success and not reference_successful_trajectory:
             raise ValueError(
                 "Failed trajectory updates require a same-turn ground-truth trajectory."
             )
         payload = {
             "source_milestone": source_milestone,
             "target_milestone": target_milestone,
-            "existing_summary": existing_summary.__dict__,
             "success_or_failure": (
                 "success" if trajectory_success else "failure"
             ),
             "trajectory": trajectory,
             "failure_reason": failure_reason,
-            "ground_truth_trajectory": ground_truth_trajectory,
+            "reference_successful_trajectory": (
+                reference_successful_trajectory or {}
+            ),
         }
         raw = self.client.complete(
-            tool_summary_system_prompt(trajectory_success),
-            tool_summary_user_prompt(payload),
+            trajectory_writer_system_prompt(trajectory_success),
+            trajectory_writer_user_prompt(payload),
         )
-        parsed = parse_tool_summary_update_xml(raw)
-        if set(parsed) != {"operations", "checklist"}:
+        return parse_trajectory_summary_xml(raw)
+
+    def merge_tool_summary(
+        self,
+        trajectory_summary: dict[str, Any],
+        all_tool_summaries: list[dict[str, Any]],
+        target_edge_id: str,
+    ) -> dict[str, Any]:
+        raw = self.client.complete(
+            tool_summary_merger_system_prompt(all_tool_summaries),
+            tool_summary_merger_user_prompt(
+                {
+                    "target_edge_id": target_edge_id,
+                    "trajectory_summary": trajectory_summary,
+                }
+            ),
+        )
+        parsed = parse_tool_summary_merge_xml(raw)
+        if parsed["target_edge_id"] != target_edge_id:
             raise ValueError(
-                "Tool Summary update must contain exactly: "
-                "operations, checklist"
+                "Tool Summary merger returned the wrong target_edge_id: "
+                f"{parsed['target_edge_id']} != {target_edge_id}"
             )
-        operations = parsed["operations"]
-        checklist = parsed["checklist"]
-        if not isinstance(operations, list) or not isinstance(checklist, list):
-            raise ValueError(
-                "Tool Summary operations and checklist must be lists."
-            )
-        normalized_operations: list[dict[str, Any]] = []
-        for item in operations:
-            if not isinstance(item, dict):
-                raise ValueError("Tool Summary operation must be an object.")
-            operation = str(item.get("operation", "")).upper()
-            if operation not in {"ADD", "EDIT"}:
-                raise ValueError(
-                    f"Invalid Tool Summary operation: {operation}"
-                )
-            content = str(item.get("content", "")).strip()
-            if not content:
-                raise ValueError(
-                    "Tool Summary operation is missing content."
-                )
-            normalized = {"operation": operation, "content": content}
-            if operation == "EDIT":
-                insight_id = item.get("insight_id")
-                if not isinstance(insight_id, int):
-                    raise ValueError(
-                        "EDIT operation is missing an integer insight_id."
-                    )
-                normalized["insight_id"] = insight_id
-            normalized_operations.append(normalized)
-        return {
-            "operations": normalized_operations,
-            "checklist": [
-                str(item).strip()
-                for item in checklist
-                if str(item).strip()
-            ],
-        }
+        return parsed
 
 
 class RuleBasedMemoryGenerator(MemoryGenerator):
@@ -279,47 +271,110 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
             }
         )
 
-    def update_tool_summary(
+    def write_trajectory_summary(
         self,
-        existing_summary: ToolSummary,
         trajectory: dict[str, Any],
         trajectory_success: bool,
         failure_reason: str | None = None,
+        reference_successful_trajectory: dict[str, Any] | None = None,
         *,
-        source_milestone: str = "",
-        target_milestone: str = "",
-        ground_truth_trajectory: dict[str, Any] | None = None,
+        source_milestone: str,
+        target_milestone: str,
     ) -> dict[str, Any]:
         if trajectory_success:
-            content = (
+            analysis = "The required conditions and result evidence were confirmed."
+            insight = (
                 "Verify that all required conditions are confirmed before "
                 "treating the milestone transition as complete."
             )
+            rule = {
+                "condition": "When a milestone transition depends on tool effects.",
+                "action": "Confirm the required result and resulting state before advancing.",
+                "reason": "Observed evidence prevents unsupported completion claims.",
+            }
             checklist = [
                 "required environment state matches the target milestone",
                 "required result evidence confirmed",
             ]
         else:
-            content = (
+            analysis = failure_reason or "BFCL turn validation failed."
+            insight = (
                 "Do not advance on unsupported assumptions; verify required "
                 "conditions and tool outcomes before committing the transition."
             )
+            rule = {
+                "condition": "When tool results or prerequisites are not confirmed.",
+                "action": "Avoid advancing; instead inspect outcomes and establish missing prerequisites.",
+                "reason": "Unsupported assumptions can leave the target transition incomplete.",
+            }
             checklist = [
-                *existing_summary.checklist,
                 "transition prerequisites verified",
             ]
-        existing_contents = {
-            str(item["content"])
-            for item in existing_summary.key_insights
-        }
-        operations = (
-            []
-            if content in existing_contents
-            else [{"operation": "ADD", "content": content}]
-        )
         return {
-            "operations": operations,
-            "checklist": list(dict.fromkeys(checklist)),
+            "analysis": analysis,
+            "insights": [insight],
+            "rules": [rule],
+            "checklist": checklist,
+        }
+
+    def merge_tool_summary(
+        self,
+        trajectory_summary: dict[str, Any],
+        all_tool_summaries: list[dict[str, Any]],
+        target_edge_id: str,
+    ) -> dict[str, Any]:
+        target = next(
+            item
+            for item in all_tool_summaries
+            if item["edge_id"] == target_edge_id
+        )
+        existing_summary = ToolSummary.from_dict(target["tool_summary"])
+        existing_insights = {
+            str(item["content"]) for item in existing_summary.key_insights
+        }
+        insight_operations = [
+            {"operation": "ADD", "content": content}
+            for content in trajectory_summary.get("insights", [])
+            if str(content) not in existing_insights
+        ]
+        existing_rules = {
+            (
+                str(item["condition"]),
+                str(item["action"]),
+                str(item["reason"]),
+            )
+            for item in existing_summary.rules
+        }
+        rule_operations = [
+            {
+                "operation": "ADD",
+                "condition": str(item["condition"]),
+                "action": str(item["action"]),
+                "reason": str(item["reason"]),
+            }
+            for item in trajectory_summary.get("rules", [])
+            if (
+                str(item["condition"]),
+                str(item["action"]),
+                str(item["reason"]),
+            )
+            not in existing_rules
+        ]
+        return {
+            "target_edge_id": target_edge_id,
+            "insight_operations": insight_operations,
+            "rule_operations": rule_operations,
+            "checklist": list(
+                dict.fromkeys(
+                    [
+                        *existing_summary.checklist,
+                        *[
+                            str(item)
+                            for item in trajectory_summary.get("checklist", [])
+                        ],
+                    ]
+                )
+            ),
         }
 
 

@@ -22,7 +22,7 @@ from bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker import (
     state_checker,
 )
 
-from .utils import canonicalize, json_safe, public_state
+from .utils import canonicalize, public_state
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

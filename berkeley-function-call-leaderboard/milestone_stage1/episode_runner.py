@@ -9,7 +9,7 @@ from bfcl_eval.constants.default_prompts import MAXIMUM_STEP_LIMIT
 from .agents import AgentPolicy, build_agent
 from .bfcl_adapter import BFCLCase, BFCLSession
 from .config import ExperimentConfig
-from .edge_memory import EdgeMemoryManager
+from .edge_memory import EdgeMemoryManager, EdgeUpdateResult
 from .graph_store import GraphStore
 from .memory_generator import MemoryGenerator
 from .prompts import memory_injection_text
@@ -267,55 +267,16 @@ class EpisodeRunner:
                             bfcl_validation=validation,
                             source="agent",
                         )
-                        prior_edge, prior_similarity = (
-                            self.graph.find_situation_edge(
-                                current_node,
-                                transition_target,
-                                situation,
-                            )
-                        )
-                        previous_summary = (
-                            dataclass_to_dict(
-                                deepcopy(prior_edge.tool_summary)
-                            )
-                            if prior_edge is not None
-                            else dataclass_to_dict(ToolSummary())
-                        )
                         updated = self.edge_manager.record_success(
                             success, situation
                         )
                         selected_edge_id = updated.edge.edge_id
-                        latest_version = (
-                            updated.edge.versions[-1]
-                            if updated.edge.versions
-                            else None
-                        )
                         memory_update.update(
-                            {
-                                "status": "updated",
-                                "eligible": True,
-                                "edge_id": updated.edge.edge_id,
-                                "graph_operation": (
-                                    updated.graph_operation
-                                ),
-                                "summary_operation": (
-                                    updated.summary_operation
-                                ),
-                                "situation_similarity": round(
-                                    prior_similarity, 6
-                                ),
-                                "trajectory_id": success.trajectory_id,
-                                "trajectory_outcome": "success",
-                                "reason": (
-                                    latest_version.reason
-                                    if latest_version is not None
-                                    else ""
-                                ),
-                                "tool_summary_before": previous_summary,
-                                "tool_summary_after": dataclass_to_dict(
-                                    updated.edge.tool_summary
-                                ),
-                            }
+                            self._memory_update_payload(
+                                updated,
+                                success.trajectory_id,
+                                "success",
+                            )
                         )
                     break
 
@@ -344,20 +305,6 @@ class EpisodeRunner:
                     step_limit_reached=step_limit_reached,
                 )
                 if self.config.mode == "full":
-                    prior_edge, prior_similarity = (
-                        self.graph.find_situation_edge(
-                            current_node,
-                            transition_target,
-                            situation,
-                        )
-                    )
-                    previous_summary = (
-                        dataclass_to_dict(
-                            deepcopy(prior_edge.tool_summary)
-                        )
-                        if prior_edge is not None
-                        else dataclass_to_dict(ToolSummary())
-                    )
                     updated = self.edge_manager.record_failure(
                         failure,
                         situation,
@@ -365,41 +312,15 @@ class EpisodeRunner:
                     )
                     edge = updated.edge
                     selected_edge_id = updated.edge.edge_id
-                    latest_version = (
-                        updated.edge.versions[-1]
-                        if updated.edge.versions
-                        else None
-                    )
                     memory_update.update(
-                        {
-                            "status": "updated",
-                            "eligible": True,
-                            "edge_id": updated.edge.edge_id,
-                            "graph_operation": updated.graph_operation,
-                            "summary_operation": (
-                                updated.summary_operation
-                            ),
-                            "situation_similarity": round(
-                                prior_similarity, 6
-                            ),
-                            "trajectory_id": failure.trajectory_id,
-                            "trajectory_outcome": "failure",
-                            "reason": (
-                                latest_version.reason
-                                if latest_version is not None
-                                else ""
-                            ),
-                            "tool_summary_before": previous_summary,
-                            "tool_summary_after": dataclass_to_dict(
-                                updated.edge.tool_summary
-                            ),
-                            "failure_trajectory_ids": [
-                                *memory_update[
-                                    "failure_trajectory_ids"
-                                ],
-                                failure.trajectory_id,
-                            ],
-                        }
+                        self._memory_update_payload(
+                            updated,
+                            failure.trajectory_id,
+                            "failure",
+                        )
+                    )
+                    memory_update["failure_trajectory_ids"].append(
+                        failure.trajectory_id
                     )
 
                 attempt_index += 1
@@ -469,6 +390,32 @@ class EpisodeRunner:
             turns=turn_results,
             elapsed_seconds=round(time.time() - started, 6),
         )
+
+    @staticmethod
+    def _memory_update_payload(
+        updated: EdgeUpdateResult,
+        trajectory_id: str,
+        trajectory_outcome: str,
+    ) -> dict[str, Any]:
+        versions = updated.edge.versions
+        latest = versions[-1]
+        previous = versions[-2].tool_summary if len(versions) > 1 else ToolSummary()
+        return {
+            "status": "updated",
+            "eligible": True,
+            "edge_id": updated.edge.edge_id,
+            "graph_operation": updated.graph_operation,
+            "summary_operation": updated.summary_operation,
+            "situation_similarity": round(updated.situation_similarity, 6),
+            "trajectory_id": trajectory_id,
+            "trajectory_outcome": trajectory_outcome,
+            "reason": latest.reason,
+            "tool_summary_before": dataclass_to_dict(previous),
+            "tool_summary_after": dataclass_to_dict(updated.edge.tool_summary),
+            "trajectory_summary": latest.trajectory_summary,
+            "reference_trajectory_id": latest.reference_trajectory_id,
+            "merge_update": latest.merge_update,
+        }
 
     def _build_memory_text(self, current_node: str, edge: Any) -> str | None:
         if self.config.mode == "baseline":

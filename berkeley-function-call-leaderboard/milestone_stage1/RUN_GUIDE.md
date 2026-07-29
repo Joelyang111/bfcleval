@@ -92,7 +92,7 @@ OK
 - BFCL 当前 turn 验证后沿所选边导航；
 - 自环节点；
 - 相同情景更新边和不同情景新增平行边；
-- 成功和失败轨迹通过 `ADD/EDIT` 演化对应边的 Tool Summary；
+- 成功和失败轨迹先提炼候选知识，再通过 `ADD/REFINE/EDIT` 演化对应边的 Tool Summary；
 - 同一个 BFCL turn 内失败后重试；
 - 报告和图数据的基本结构。
 
@@ -116,8 +116,9 @@ agent.provider = gt
 默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary，并使用本地
 `all-MiniLM-L6-v2` 生成 384 维归一化 embedding。
 
-结构化输出格式为：milestone 和 Situation Summary 使用 JSON；Tool Summary
-演化使用 XML，解析后以带稳定 insight ID 的结构化数据写入图和 HTML 报告。
+结构化输出格式为：milestone 和 Situation Summary 使用 JSON；轨迹知识提炼和
+Tool Summary 合并使用 XML。Tool Summary 包含带稳定 ID 的 insight、条件化 rule
+和 checklist，Writer 与 Merger 的中间结果同时写入边版本和 HTML 报告。
 
 主要参数：
 
@@ -125,7 +126,6 @@ agent.provider = gt
 {
   "episodes": 30,
   "mode": "full",
-  "failure_memories_per_prompt": 2,
   "terminate_on_first_failure": true,
   "thresholds": {
     "situation_merge": 0.9,
@@ -141,7 +141,6 @@ agent.provider = gt
 
 - `episodes`：重复运行同一 BFCL case 的次数；
 - `mode`：`baseline`、`milestone_only` 或 `full`；
-- `failure_memories_per_prompt`：旧版节点级失败注入的兼容配置，当前边级学习流程不再使用；
 - `terminate_on_first_failure=true`：一次失败后立即结束当前 episode，开始下一轮；
 - `situation_merge`：新成功情景与已有边情景的合并阈值；
 - `situation_retrieval`：执行前检索边时的最低情景相似度；

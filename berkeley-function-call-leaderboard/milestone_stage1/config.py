@@ -52,7 +52,6 @@ class ExperimentConfig:
     output_root: str = "milestone_stage1/artifacts"
     episodes: int = 30
     mode: str = "full"
-    failure_memories_per_prompt: int = 2
     terminate_on_first_failure: bool = True
     thresholds: ThresholdConfig = field(default_factory=ThresholdConfig)
     generator: GeneratorConfig = field(default_factory=GeneratorConfig)

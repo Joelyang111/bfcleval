@@ -22,9 +22,10 @@ checkers. It does not modify BFCL source files.
 
 ## Design invariants
 
-1. Ground-truth calls are used for offline graph construction and as a
-   same-turn diagnostic reference when a failed trajectory evolves an edge.
-   Online milestone extraction always receives the agent's actual calls.
+1. Ground-truth calls are never provided to the acting agent or online
+   milestone extractor. The failure-memory Writer may compare a failed agent
+   trajectory with the same turn's stored GT successful trajectory before the
+   Merger updates Tool Summary.
 2. Milestones are generated once per execution attempt, not per tool step.
 3. `NO_NEW_MILESTONE` is represented by a self-loop.
 4. Online milestone text is trajectory evidence, not a navigation key. Before
@@ -36,7 +37,8 @@ checkers. It does not modify BFCL source files.
    cosine similarity at least `situation_merge`; otherwise it creates a
    parallel edge.
 6. A failed attempt is stored on the selected transition edge and immediately
-   evolves that edge's Tool Summary through XML `ADD`/`EDIT` operations. By
+   evolves that edge's Tool Summary through a trajectory Writer followed by
+   XML `ADD`/`REFINE`/`EDIT` merge operations. By
    default it ends the episode; setting `terminate_on_first_failure=false`
    enables same-turn retries with the updated summary.
 7. Every episode resets the BFCL environment and chat state. Only graph memory

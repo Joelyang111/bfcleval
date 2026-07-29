@@ -103,6 +103,7 @@ def _normalized_stage(value: Any) -> str:
 @dataclass
 class ToolSummary:
     key_insights: list[dict[str, Any]] = field(default_factory=list)
+    rules: list[dict[str, Any]] = field(default_factory=list)
     checklist: list[str] = field(default_factory=list)
 
     @classmethod
@@ -129,8 +130,37 @@ class ToolSummary:
             insights.append({"id": insight_id, "content": content})
             used_ids.add(insight_id)
             next_id = max(next_id, insight_id + 1)
+        rules: list[dict[str, Any]] = []
+        used_rule_ids: set[int] = set()
+        next_rule_id = 1
+        for item in raw.get("rules", []):
+            if not isinstance(item, dict):
+                continue
+            condition = str(item.get("condition", "")).strip()
+            action = str(item.get("action", "")).strip()
+            reason = str(item.get("reason", "")).strip()
+            if not condition or not action or not reason:
+                continue
+            try:
+                rule_id = int(item.get("id", next_rule_id))
+            except (TypeError, ValueError):
+                rule_id = next_rule_id
+            while rule_id <= 0 or rule_id in used_rule_ids:
+                rule_id = next_rule_id
+                next_rule_id += 1
+            rules.append(
+                {
+                    "id": rule_id,
+                    "condition": condition,
+                    "action": action,
+                    "reason": reason,
+                }
+            )
+            used_rule_ids.add(rule_id)
+            next_rule_id = max(next_rule_id, rule_id + 1)
         return cls(
             key_insights=insights,
+            rules=rules,
             checklist=[str(item) for item in raw.get("checklist", [])],
         )
 
@@ -209,6 +239,9 @@ class EdgeVersion:
     tool_summary: ToolSummary
     trajectory_id: str
     reason: str = ""
+    reference_trajectory_id: str = ""
+    trajectory_summary: dict[str, Any] = field(default_factory=dict)
+    merge_update: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

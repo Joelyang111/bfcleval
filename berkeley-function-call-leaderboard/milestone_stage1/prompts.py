@@ -79,86 +79,102 @@ def situation_user_prompt(payload: dict) -> str:
 Return the situation summary JSON."""
 
 
-TOOL_SUMMARY_COMMON_PROMPT = """You are an agent memory evolution module.
-Update the Tool Summary stored on one milestone-transition edge.
+TRAJECTORY_WRITER_COMMON_PROMPT = """You are a trajectory-to-memory writer.
 
-The Tool Summary contains reusable procedural knowledge for moving from the source milestone to the target milestone:
-{
-  "key_insights": [{"id": 1, "content": "A stable decision principle."}],
-  "checklist": ["An observable condition required before transition."]
-}
+Extract candidate procedural knowledge from exactly one tool-use trajectory for the transition from the source milestone to the target milestone.
 
-Do not summarize the supplied trajectory. Extract knowledge that remains useful across different tools and execution orders.
-For failed updates, a successful Ground-Truth Trajectory for the same turn is also provided as diagnostic evidence.
+Do not compare against existing memory and do not produce ADD, REFINE, or EDIT operations. Another module will merge your candidate knowledge later.
 
-Key Insights:
-- explain high-level principles that make the transition reliable;
-- must not be individual tool calls or trajectory-specific descriptions;
-- should not duplicate knowledge already covered by another insight.
+The candidate memory has three distinct parts:
 
-Checklist items:
-- describe observable verification conditions, not actions or tool sequences;
-- preserve useful existing conditions;
-- add missing conditions and remove redundant ones when necessary.
+1. Insights
+- High-level principles that remain useful across tools and execution orders.
+- Do not describe individual calls or narrate the trajectory.
+- Do not include concrete instructions that belong in Rules.
 
-Use EDIT when an existing insight is incomplete, too specific, missing a condition, or insufficiently robust. Preserve its core meaning, include its integer insight_id, and do not merge unrelated principles.
-Use ADD only for a genuinely new, reusable transition principle.
-Return an empty operations list only when the trajectory provides no additional insight.
+2. Rules
+Each rule must contain:
+- condition: an observable situation in which the rule applies;
+- action: concrete operational guidance describing what to do or avoid;
+- reason: the causal reason the guidance supports success or prevents failure.
 
-The updated knowledge should become more general, robust, reusable, and effective at preventing future failures.
+Rules may mention a specific operation, argument constraint, ordering dependency, or tool behavior when that detail is supported by observable trajectory evidence and is necessary to improve reliability.
+
+3. Checklist
+- Observable conditions that must be confirmed before treating the target milestone as achieved.
+- Checklist items describe verified outcomes, not actions.
+
+Do not infer facts from an attempted call alone. Support every candidate with tool results, validation evidence, or observable state changes.
 
 Return XML only with exactly this structure:
-<tool_summary>
-  <operations>
-    <operation type="ADD"><content>...</content></operation>
-    <operation type="EDIT" insight_id="1"><content>...</content></operation>
-  </operations>
+<trajectory_summary>
+  <analysis>Brief causal analysis of the outcome.</analysis>
+  <insights>
+    <insight>Optional high-level reusable principle.</insight>
+  </insights>
+  <rules>
+    <rule>
+      <condition>Observable situation in which the rule applies.</condition>
+      <action>Concrete imperative guidance.</action>
+      <reason>Causal reason for the guidance.</reason>
+    </rule>
+  </rules>
   <checklist>
-    <item>...</item>
+    <item>Observable completion condition.</item>
   </checklist>
-</tool_summary>
+</trajectory_summary>
 
-Use only ADD or EDIT. EDIT must include an integer insight_id. Return an empty <operations /> element when no insight needs to change. Always return the complete checklist. Do not include Markdown fences or text outside <tool_summary>. Escape XML-reserved characters in text values."""
-
-
-TOOL_SUMMARY_SUCCESS_PROMPT = """The supplied trajectory succeeded.
-
-Use it as positive evidence for this milestone transition. Identify:
-- effective decision principles that made the transition reliable;
-- necessary verification conditions satisfied before the target milestone;
-- patterns that remain valid across different tools or execution orders.
-
-Use EDIT when the trajectory exposes a missing condition or makes an existing insight more general. Use ADD only for a new reusable principle. Do not infer a condition merely because an action was attempted; it must be supported by tool results or state changes."""
+Return <insights />, <rules />, or <checklist /> when the trajectory provides no supported knowledge for that section. The analysis element is required. Do not include Markdown fences or text outside <trajectory_summary>. Escape XML-reserved characters in text values."""
 
 
-TOOL_SUMMARY_FAILURE_PROMPT = """The supplied execution trajectory failed. A successful Ground-Truth Trajectory for the same turn is also supplied as diagnostic evidence.
+TRAJECTORY_WRITER_SUCCESS_PROMPT = """The supplied trajectory succeeded.
 
-Compare the two trajectories before updating the Tool Summary:
-1. Infer the intended transition from the request, source milestone, and target milestone.
-2. Preserve any prefix of the failed trajectory whose tool results or observable state changes are consistent with the intended transition.
-3. Find the earliest causal divergence that explains the failure. Check for a wrong or missing function, argument name/value/type/destination, prerequisite, ordering constraint, unnecessary action, unsupported assumption, output transformation, or missing verification.
-4. Contrast the observable effects of that divergence with the successful reference: tool results and state before/after are stronger evidence than surface-level call similarity.
-5. Convert only the causal difference into a concise, reusable decision principle and observable checklist condition.
+1. Identify the Winning Move
 
-The Ground-Truth Trajectory is a diagnostic reference, not a mandatory tool sequence. Different calls or ordering are valid when they satisfy the same request and observable postconditions. Do not add an insight when the difference is merely stylistic or both approaches are observably valid.
+Find the specific decision, tool use, argument choice, execution order, result-handling step, or verification loop that most directly made the transition successful or efficient. Use only evidence supported by tool results, state changes, or validation. Do not treat incidental successful actions as necessary.
 
-Use EDIT when an existing insight is related but missing the condition needed to prevent this failure. Use ADD only for a distinct reusable principle not already represented. Preserve supported existing knowledge. Do not copy either trajectory's call sequence, invent unavailable evidence, or overfit to task-specific names and values.
+2. Generate a Best-Practice Rule
 
-The resulting Tool Summary must be usable by an execution-time agent. Never mention ground truth, golden answers, validators, checkers, hidden state, trajectory comparison, or the fact that a previous attempt failed. State the insight directly as an actionable principle. When exact output content or format is required, explicitly preserve tool output unchanged unless the request requires a transformation.
+Condition: state the observable situation in which the rule applies.
+Action: give a concise, imperative instruction describing the concrete operation, argument constraint, ordering, result handling, or verification step to use.
+Reason: explain why the action improves correctness, reliability, or efficiency.
 
-Return at most 3 ADD/EDIT operations. Keep the complete checklist concise, deduplicated, and limited to observable transition conditions."""
+Generate an Insight only when the Winning Move supports a broader principle that is not already expressed by the Rule. Add checklist items only for observable conditions confirmed before the target milestone was achieved.
+
+In the analysis, briefly state why the trajectory succeeded and identify the Winning Move. Follow the XML structure defined in the common Writer prompt."""
 
 
-def tool_summary_system_prompt(trajectory_success: bool) -> str:
+TRAJECTORY_WRITER_FAILURE_PROMPT = """The supplied trajectory failed.
+
+A Ground-Truth Successful Trajectory for the same transition may be provided as positive reference evidence. It represents one valid execution, not a mandatory sequence.
+
+1. Locate the Breakpoint
+
+Compare the failed trajectory with the successful reference. Preserve calls, results, and state changes that were already correct. Then find the earliest causal difference that led to failure, such as a wrong tool or argument, missing prerequisite, incorrect order, unnecessary transformation, unsupported assumption, missing verification, or wrong transition target.
+
+Do not treat every syntactic difference from the ground truth as an error. A difference is causal only when supported by tool results, state changes, validation, or the failure reason.
+
+2. Generate a Correction Rule
+
+Condition: state when the failed operation or decision becomes incorrect or unsafe.
+Action: explicitly state what must be avoided and what should be done instead. Prefer: "Avoid <specific failed operation>; instead <specific correction or verification step>."
+Reason: explain how the Breakpoint caused the failure and why the correction prevents recurrence.
+
+Generate an Insight only when the failure supports a broader principle not already expressed by the Rule. Add checklist items only for missing or contradicted observable conditions required before the target milestone.
+
+In the analysis, briefly state the preserved successful prefix, earliest Breakpoint, and causal difference from the successful reference. Follow the XML structure defined in the common Writer prompt."""
+
+
+def trajectory_writer_system_prompt(trajectory_success: bool) -> str:
     outcome_prompt = (
-        TOOL_SUMMARY_SUCCESS_PROMPT
+        TRAJECTORY_WRITER_SUCCESS_PROMPT
         if trajectory_success
-        else TOOL_SUMMARY_FAILURE_PROMPT
+        else TRAJECTORY_WRITER_FAILURE_PROMPT
     )
-    return f"{TOOL_SUMMARY_COMMON_PROMPT}\n\n{outcome_prompt}"
+    return f"{TRAJECTORY_WRITER_COMMON_PROMPT}\n\n{outcome_prompt}"
 
 
-def tool_summary_user_prompt(payload: dict) -> str:
+def trajectory_writer_user_prompt(payload: dict) -> str:
     outcome = payload["success_or_failure"]
     trajectory_label = (
         "Successful Trajectory"
@@ -170,26 +186,100 @@ def tool_summary_user_prompt(payload: dict) -> str:
         failure_section = f"""
 【Failure Reason】
 {payload.get("failure_reason") or "Not available; use only observable evidence."}
-【Ground-Truth Successful Trajectory for the Same Turn】
-{canonical_json(payload.get("ground_truth_trajectory", {}))}
+【Ground-Truth Successful Trajectory】
+{canonical_json(payload.get("reference_successful_trajectory", {}))}
 """
     return f"""【Source Milestone】
 {payload["source_milestone"]}
 【Target Milestone】
 {payload["target_milestone"]}
-【Existing Tool Summary】
-{canonical_json(payload.get("existing_summary", {}))}
 【Trajectory Outcome】
 {outcome}
 【{trajectory_label}】
 {canonical_json(payload["trajectory"])}
-{failure_section}Return the Tool Summary update XML."""
+{failure_section}Return the trajectory_summary XML."""
+
+
+TOOL_SUMMARY_MERGER_PROMPT = """You are a Tool Summary merge and refinement module.
+
+The system context contains every existing Tool Summary in the current memory graph. Exactly one Tool Summary is marked as the target. Use non-target summaries only to detect duplication, inconsistent wording, and overly edge-specific claims. Modify only the target summary.
+
+A Tool Summary has three blocks:
+- key_insights: high-level reusable decision principles;
+- rules: conditioned operational guidance with condition, action, and reason;
+- checklist: observable conditions required before the edge transition is complete.
+
+For each candidate Insight or Rule, choose one outcome:
+
+ADD: genuinely new knowledge not covered by the target summary.
+REFINE: an existing item is valid but incomplete, too broad, too vague, or missing an important condition, operational constraint, corrective alternative, or reason. Preserve its core meaning and reference its ID.
+EDIT: an existing item is incorrect, contradicted by stronger evidence, unsafe, or materially misleading. Replace it and reference its ID.
+NO OPERATION: the candidate is already covered, unsupported, redundant, trajectory-specific, weaker than existing knowledge, or relevant only to another edge.
+
+REFINE strengthens valid knowledge. EDIT corrects invalid or misleading knowledge.
+
+Do not duplicate the same knowledge across Insights and Rules. Preserve concrete failure-avoidance operations and successful Winning Moves when supported by evidence. Return the complete checklist for the target summary: preserve supported existing conditions, add newly supported observable conditions, and remove only exact duplicates or conditions contradicted by stronger evidence.
+
+All operation IDs refer only to items in the target Tool Summary.
+
+Return XML only with exactly this structure:
+<tool_summary_update target_edge_id="...">
+  <insight_operations>
+    <operation type="ADD"><content>...</content></operation>
+    <operation type="REFINE" insight_id="1"><content>...</content></operation>
+    <operation type="EDIT" insight_id="2"><content>...</content></operation>
+  </insight_operations>
+  <rule_operations>
+    <operation type="ADD">
+      <condition>...</condition>
+      <action>...</action>
+      <reason>...</reason>
+    </operation>
+    <operation type="REFINE" rule_id="1">
+      <condition>...</condition>
+      <action>...</action>
+      <reason>...</reason>
+    </operation>
+    <operation type="EDIT" rule_id="2">
+      <condition>...</condition>
+      <action>...</action>
+      <reason>...</reason>
+    </operation>
+  </rule_operations>
+  <checklist>
+    <item>...</item>
+  </checklist>
+</tool_summary_update>
+
+Return <insight_operations /> or <rule_operations /> when no operation is needed for that block. Do not include Markdown fences or text outside <tool_summary_update>. Escape XML-reserved characters in text values."""
+
+
+def tool_summary_merger_system_prompt(
+    all_tool_summaries: list[dict],
+) -> str:
+    return f"""{TOOL_SUMMARY_MERGER_PROMPT}
+
+【All Tool Summaries】
+{canonical_json(all_tool_summaries)}"""
+
+
+def tool_summary_merger_user_prompt(payload: dict) -> str:
+    return f"""【Target Edge】
+{payload["target_edge_id"]}
+【Candidate Trajectory Summary】
+{canonical_json(payload["trajectory_summary"])}
+Merge the candidate into the target Tool Summary and return the tool_summary_update XML."""
 
 
 MEMORY_INJECTION_SYSTEM_PROMPT = """You are currently executing a tool-use task.
-Retrieved memories are guidance, not a mandatory tool sequence.
-Use the Tool Summary to understand the critical objectives and verification conditions.
-If a memory does not match the current situation, ignore it and reason from current evidence."""
+The current milestone is confirmed state. Preserve work that is already complete and do not repeat state-changing actions unless current evidence shows they are still required.
+
+The retrieved Tool Summary is guidance, not a mandatory tool sequence:
+- Use key_insights as high-level decision principles when choosing the next action.
+- Use each rule's condition and reason together with the current request, environment state, available tools, and observed results to judge relevance. If the current situation matches or is meaningfully similar, use the rule's action as guidance. Consider and combine multiple relevant rules when useful.
+- Use the checklist as observable completion criteria. Confirm each applicable item from tool results or environment state rather than assumption. If a prerequisite is not satisfied and could affect the outcome, satisfy it before proceeding.
+
+Prefer the shortest action sequence supported by current evidence. Reuse valid tool results and preserve successful partial progress. If a memory is irrelevant, conflicts with stronger current evidence, or refers to unavailable capabilities, ignore it and reason from the current task state."""
 
 def memory_injection_text(
     current_milestone: str,

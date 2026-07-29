@@ -124,6 +124,13 @@ class GraphStoreTests(unittest.TestCase):
         situation_a = SituationSummary(user_goal="alpha")
         first = manager.record_success(success_a, situation_a)
         self.assertEqual(first.graph_operation, "CREATE_EDGE")
+        self.assertTrue(first.edge.tool_summary.rules)
+        version = first.edge.versions[-1]
+        self.assertTrue(version.trajectory_summary["analysis"])
+        self.assertEqual(
+            version.merge_update["target_edge_id"],
+            first.edge.edge_id,
+        )
 
         success_a2 = SuccessTrajectory(
             **{
@@ -194,7 +201,7 @@ class GraphStoreTests(unittest.TestCase):
         self.assertEqual(selected_alpha.edge_id, alpha.edge_id)
         self.assertEqual(selected_beta.edge_id, beta.edge_id)
 
-    def test_summary_update_preserves_insights_and_applies_add_edit(
+    def test_summary_update_applies_insight_and_rule_operations(
         self,
     ) -> None:
         existing = ToolSummary(
@@ -202,14 +209,23 @@ class GraphStoreTests(unittest.TestCase):
                 {"id": 1, "content": "Verify identity before changes."},
                 {"id": 2, "content": "Confirm authorization."},
             ],
+            rules=[
+                {
+                    "id": 1,
+                    "condition": "When changing an account.",
+                    "action": "Inspect the account first.",
+                    "reason": "The target identity must be confirmed.",
+                }
+            ],
             checklist=["identity verified"],
         )
         updated = apply_tool_summary_update(
             existing,
             {
-                "operations": [
+                "target_edge_id": "e_m0_m1_0",
+                "insight_operations": [
                     {
-                        "operation": "EDIT",
+                        "operation": "REFINE",
                         "insight_id": 1,
                         "content": (
                             "Verify identity and account scope before changes."
@@ -223,6 +239,25 @@ class GraphStoreTests(unittest.TestCase):
                         ),
                     },
                 ],
+                "rule_operations": [
+                    {
+                        "operation": "EDIT",
+                        "rule_id": 1,
+                        "condition": "When changing an account.",
+                        "action": (
+                            "Inspect the account and confirm its scope first."
+                        ),
+                        "reason": (
+                            "An unverified scope can modify the wrong account."
+                        ),
+                    },
+                    {
+                        "operation": "ADD",
+                        "condition": "When authorization is not confirmed.",
+                        "action": "Avoid mutation; obtain authorization first.",
+                        "reason": "Unauthorized changes cannot be committed.",
+                    },
+                ],
                 "checklist": [
                     "identity verified",
                     "authorization confirmed",
@@ -231,6 +266,7 @@ class GraphStoreTests(unittest.TestCase):
         )
 
         self.assertEqual(len(updated.key_insights), 3)
+        self.assertEqual(len(updated.rules), 2)
         self.assertEqual(
             updated.key_insights[0]["content"],
             "Verify identity and account scope before changes.",
@@ -240,6 +276,11 @@ class GraphStoreTests(unittest.TestCase):
             "Confirm authorization.",
         )
         self.assertEqual(updated.key_insights[2]["id"], 3)
+        self.assertEqual(
+            updated.rules[0]["action"],
+            "Inspect the account and confirm its scope first.",
+        )
+        self.assertEqual(updated.rules[1]["id"], 2)
         self.assertEqual(
             updated.checklist,
             ["identity verified", "authorization confirmed"],

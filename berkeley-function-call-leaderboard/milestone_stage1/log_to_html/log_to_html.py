@@ -669,15 +669,12 @@ def _inferred_memory_retrieval(
         ]
     else:
         # Compatibility with old node-scoped failure logs.
-        limit = int(
-            run.config.get("failure_memories_per_prompt", 2) or 2
-        )
         failure_ids = [
             str(item.get("trajectory_id"))
             for item in run.failures
             if int(item.get("episode_index", -1)) < episode_index
             and str(item.get("source_node", "")) == source_node
-        ][-limit:]
+        ]
     return {
         "enabled": run.mode != "baseline",
         "source_node": source_node,
@@ -739,8 +736,13 @@ def _inferred_memory_update(
             "trajectory_id": version.get("trajectory_id"),
             "trajectory_outcome": outcome,
             "reason": version.get("reason", ""),
+            "reference_trajectory_id": version.get(
+                "reference_trajectory_id", ""
+            ),
             "tool_summary_before": before,
             "tool_summary_after": version.get("tool_summary", {}),
+            "trajectory_summary": version.get("trajectory_summary", {}),
+            "merge_update": version.get("merge_update", {}),
             "failure_trajectory_ids": (
                 trajectory_ids if outcome == "failure" else []
             ),
@@ -879,6 +881,10 @@ def _render_memory_update(payload: dict[str, Any]) -> str:
         ),
         ("更新原因", payload.get("reason") or "—"),
         (
+            "对照成功轨迹",
+            payload.get("reference_trajectory_id") or "无",
+        ),
+        (
             "边上失败轨迹",
             "、".join(map(str, payload.get("failure_trajectory_ids", []))) or "无",
         ),
@@ -899,6 +905,18 @@ def _render_memory_update(payload: dict[str, Any]) -> str:
         content += (
             '<div class="subblock"><span>更新后</span>'
             f'<pre>{_e(_json_text(payload.get("tool_summary_after", {})))}</pre>'
+            "</div>"
+        )
+    if payload.get("trajectory_summary"):
+        content += (
+            '<div class="subblock"><span>轨迹知识提取</span>'
+            f'<pre>{_e(_json_text(payload["trajectory_summary"]))}</pre>'
+            "</div>"
+        )
+    if payload.get("merge_update"):
+        content += (
+            '<div class="subblock"><span>Summary 合并操作</span>'
+            f'<pre>{_e(_json_text(payload["merge_update"]))}</pre>'
             "</div>"
         )
     return content

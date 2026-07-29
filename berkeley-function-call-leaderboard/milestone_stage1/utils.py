@@ -157,64 +157,169 @@ def _parse_xml_root(text: str, expected_tag: str) -> ET.Element:
     return root
 
 
-def _child_text(root: ET.Element, tag: str) -> str:
-    matches = root.findall(tag)
-    if len(matches) != 1:
-        raise ValueError(f"Expected exactly one <{tag}> element.")
-    return "".join(matches[0].itertext()).strip()
+def _element_text(element: ET.Element) -> str:
+    return "".join(element.itertext()).strip()
 
 
-def parse_tool_summary_update_xml(text: str) -> dict[str, Any]:
-    root = _parse_xml_root(text, "tool_summary")
-    if [child.tag for child in root] != ["operations", "checklist"]:
+def _rule_fields(element: ET.Element, context: str) -> dict[str, str]:
+    if [child.tag for child in element] != [
+        "condition",
+        "action",
+        "reason",
+    ]:
         raise ValueError(
-            "Tool Summary XML must contain <operations> then <checklist>."
+            f"{context} must contain condition, action, then reason."
+        )
+    fields = {
+        child.tag: _element_text(child)
+        for child in element
+    }
+    if not all(fields.values()):
+        raise ValueError(
+            f"{context} condition, action, and reason must not be empty."
+        )
+    return fields
+
+
+def _item_texts(parent: ET.Element, context: str) -> list[str]:
+    items = []
+    for element in parent:
+        if element.tag != "item":
+            raise ValueError(f"Only <item> elements are allowed in {context}.")
+        if content := _element_text(element):
+            items.append(content)
+    return items
+
+
+def parse_trajectory_summary_xml(text: str) -> dict[str, Any]:
+    root = _parse_xml_root(text, "trajectory_summary")
+    if [child.tag for child in root] != [
+        "analysis",
+        "insights",
+        "rules",
+        "checklist",
+    ]:
+        raise ValueError(
+            "Trajectory Summary XML must contain analysis, insights, rules, "
+            "then checklist."
+        )
+    analysis_element, insights_element, rules_element, checklist_element = root
+    analysis = _element_text(analysis_element)
+    if not analysis:
+        raise ValueError("Trajectory Summary analysis must not be empty.")
+
+    insights: list[str] = []
+    for element in insights_element:
+        if element.tag != "insight":
+            raise ValueError("Only <insight> elements are allowed in <insights>.")
+        if content := _element_text(element):
+            insights.append(content)
+
+    rules: list[dict[str, str]] = []
+    for element in rules_element:
+        if element.tag != "rule":
+            raise ValueError("Only <rule> elements are allowed in <rules>.")
+        rules.append(_rule_fields(element, "Trajectory rule"))
+    return {
+        "analysis": analysis,
+        "insights": insights,
+        "rules": rules,
+        "checklist": _item_texts(
+            checklist_element, "trajectory checklist"
+        ),
+    }
+
+
+def parse_tool_summary_merge_xml(text: str) -> dict[str, Any]:
+    root = _parse_xml_root(text, "tool_summary_update")
+    if [child.tag for child in root] != [
+        "insight_operations",
+        "rule_operations",
+        "checklist",
+    ]:
+        raise ValueError(
+            "Tool Summary update XML must contain insight_operations, "
+            "rule_operations, then checklist."
+        )
+    target_edge_id = str(root.get("target_edge_id", "")).strip()
+    if not target_edge_id:
+        raise ValueError(
+            "Tool Summary update is missing target_edge_id."
         )
 
-    operations_element = root.find("operations")
-    checklist_element = root.find("checklist")
-    assert operations_element is not None
-    assert checklist_element is not None
+    (
+        insight_operations_element,
+        rule_operations_element,
+        checklist_element,
+    ) = root
 
-    operations: list[dict[str, Any]] = []
-    for element in operations_element:
+    insight_operations: list[dict[str, Any]] = []
+    for element in insight_operations_element:
         if element.tag != "operation":
             raise ValueError(
-                "Only <operation> elements are allowed in <operations>."
+                "Only <operation> elements are allowed in insight_operations."
             )
         operation = element.get("type", "").upper()
-        if operation not in {"ADD", "EDIT"}:
+        if operation not in {"ADD", "REFINE", "EDIT"}:
             raise ValueError(
-                f"Invalid Tool Summary operation: {operation}"
+                f"Invalid Tool Summary insight operation: {operation}"
             )
-        content = _child_text(element, "content")
+        if [child.tag for child in element] != ["content"]:
+            raise ValueError(
+                "Each insight operation must contain exactly one content."
+            )
+        content = _element_text(element[0])
         if not content:
             raise ValueError(
-                "Tool Summary operation is missing content."
+                "Tool Summary insight operation is missing content."
             )
         item: dict[str, Any] = {
             "operation": operation,
             "content": content,
         }
-        if operation == "EDIT":
+        if operation != "ADD":
             try:
                 item["insight_id"] = int(element.attrib["insight_id"])
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
-                    "EDIT operation is missing an integer insight_id."
+                    f"{operation} insight operation is missing an integer "
+                    "insight_id."
                 ) from exc
-        operations.append(item)
+        insight_operations.append(item)
 
-    checklist: list[str] = []
-    for element in checklist_element:
-        if element.tag != "item":
+    rule_operations: list[dict[str, Any]] = []
+    for element in rule_operations_element:
+        if element.tag != "operation":
             raise ValueError(
-                "Only <item> elements are allowed in <checklist>."
+                "Only <operation> elements are allowed in rule_operations."
             )
-        content = "".join(element.itertext()).strip()
-        if content:
-            checklist.append(content)
-    return {"operations": operations, "checklist": checklist}
+        operation = element.get("type", "").upper()
+        if operation not in {"ADD", "REFINE", "EDIT"}:
+            raise ValueError(
+                f"Invalid Tool Summary rule operation: {operation}"
+            )
+        fields = _rule_fields(element, "Rule operation")
+        item = {
+            "operation": operation,
+            **fields,
+        }
+        if operation != "ADD":
+            try:
+                item["rule_id"] = int(element.attrib["rule_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{operation} rule operation is missing an integer rule_id."
+                ) from exc
+        rule_operations.append(item)
+
+    return {
+        "target_edge_id": target_edge_id,
+        "insight_operations": insight_operations,
+        "rule_operations": rule_operations,
+        "checklist": _item_texts(
+            checklist_element, "Tool Summary checklist"
+        ),
+    }
 
 
 def write_json(path: str | Path, value: Any) -> None:

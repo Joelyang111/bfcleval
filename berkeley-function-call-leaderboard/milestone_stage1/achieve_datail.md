@@ -107,11 +107,9 @@ Situation Summary 描述走这条边之前的情景，包括：
 
 Tool Summary 描述完成该状态转移时有用的操作经验，包括：
 
-- 应使用哪些工具；
-- 推荐的工具调用顺序；
-- 重要参数如何填写；
-- 哪些状态必须检查；
-- 容易出现的错误和注意事项。
+- `key_insights`：跨工具和执行顺序复用的高层决策原则；
+- `rules`：包含适用条件、具体操作指导和因果原因的规则；
+- `checklist`：完成状态转移前必须确认的可观察条件。
 
 ### 3.3 平行边
 
@@ -148,7 +146,7 @@ m1 -- 情景B + 工具经验B --> m2
 
 - 提供当前 milestone；
 - 检索并提供匹配边的 Tool Summary；
-- 成功轨迹可以通过 `ADD/EDIT` 更新边；
+- 成功轨迹可以通过 `ADD/REFINE/EDIT` 更新边；
 - 失败轨迹关联到所选边，并将可复用的避免失败知识写入 Tool Summary。
 
 三个实验组必须使用不同的输出目录。不能把 full 实验已经更新过的图交给 baseline 或 milestone-only。
@@ -213,8 +211,9 @@ full:
 `target_milestone` 只作为 Situation Summary prompt 的输入，用来生成
 `pending_objective`；它不直接注入执行 agent，也不出现在 Situation Summary 输出中。
 
-失败经验不会以原始轨迹单独注入。失败轨迹先被归纳为可复用的
-`ADD/EDIT` insight 和 checklist，再通过更新后的 Tool Summary 注入。
+失败经验不会以原始轨迹单独注入。Writer 会将失败轨迹与同 turn 的 GT 成功
+轨迹对照，提炼 Breakpoint、correction rule、insight 和 checklist；Merger 再
+结合全图 Tool Summary 生成 `ADD/REFINE/EDIT`，通过更新后的摘要注入。
 
 ### 6.4 模型执行工具
 
@@ -340,25 +339,33 @@ situation_merge = 0.90
 
 如果相似度不低于 `0.90`，更新已有边的 Tool Summary：
 
-- `ADD`：增加新的可复用 insight，并分配稳定 ID；
-- `EDIT`：通过 `insight_id` 修正或增强已有 insight；
-- 空 operations：已有 insight 不需要改变，但仍返回完整 checklist。
+- `ADD`：增加新的可复用 insight 或 rule，并分配各自稳定的 ID；
+- `REFINE`：保留正确核心，对已有 insight 或 rule 补充条件、操作约束或原因；
+- `EDIT`：修正错误、冲突、不安全或具有误导性的已有 insight 或 rule；
+- 空 operations：已有知识不需要改变，但仍返回完整 checklist。
 
-Tool Summary 更新由模型以 XML 返回：
+更新拆成两次模型调用。Writer 先输出：
 
 ```xml
-<tool_summary>
-  <operations>
-    <operation type="ADD"><content>...</content></operation>
-    <operation type="EDIT" insight_id="1"><content>...</content></operation>
-  </operations>
+<trajectory_summary>
+  <analysis>...</analysis>
+  <insights><insight>...</insight></insights>
+  <rules>
+    <rule>
+      <condition>...</condition>
+      <action>...</action>
+      <reason>...</reason>
+    </rule>
+  </rules>
   <checklist>
     <item>...</item>
   </checklist>
-</tool_summary>
+</trajectory_summary>
 ```
 
-milestone 和 Situation Summary 仍使用 JSON；只有 Tool Summary 演化输出使用 XML。
+Merger 的 system context 包含全图 Tool Summary，并只允许修改标记的目标边；
+其 XML 输出分别包含 insight operations、rule operations 和完整 checklist。
+阶段一的 analysis 与阶段二操作均保存在边版本中。
 
 同时记录：
 
@@ -440,7 +447,7 @@ Tool Summary 更新，再结束当前 episode；如需在同一 turn 内立即�
 - 达到 BFCL 步数上限的次数；
 - 边数量；
 - 平行边数量；
-- `KEEP / ADD / EDIT` 次数；
+- `KEEP / ADD / REFINE / EDIT` 次数；
 - 边版本变化；
 - 成功和失败轨迹数量；
 - 工具调用数量；

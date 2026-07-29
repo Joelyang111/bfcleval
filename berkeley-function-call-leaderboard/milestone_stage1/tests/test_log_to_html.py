@@ -63,6 +63,26 @@ def run(mode: str, successes: list[bool]) -> RunData:
                             ),
                             "eligible": mode == "full" and success,
                             "edge_id": "e_m0_m1_0",
+                            "trajectory_summary": (
+                                {
+                                    "analysis": "The operation succeeded.",
+                                    "insights": [],
+                                    "rules": [],
+                                    "checklist": [],
+                                }
+                                if mode == "full" and success
+                                else {}
+                            ),
+                            "merge_update": (
+                                {
+                                    "target_edge_id": "e_m0_m1_0",
+                                    "insight_operations": [],
+                                    "rule_operations": [],
+                                    "checklist": [],
+                                }
+                                if mode == "full" and success
+                                else {}
+                            ),
                         },
                     }
                 ],
@@ -141,6 +161,8 @@ class LogToHtmlTests(unittest.TestCase):
         self.assertIn("执行后 Milestone（仅轨迹证据）", output)
         self.assertIn("记忆检索所得", output)
         self.assertIn("记忆更新状态", output)
+        self.assertIn("轨迹知识提取", output)
+        self.assertIn("Summary 合并操作", output)
         self.assertIn("do_work()", output)
 
     def test_reconstructs_edge_level_failure_memory(self) -> None:

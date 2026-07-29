@@ -3,7 +3,6 @@
   "output_root": "milestone_stage1/artifacts",
   "episodes": 10,
   "mode": "full",
-  "failure_memories_per_prompt": 2,
   "terminate_on_first_failure": true,
   "thresholds": {
     "situation_merge": 0.9,

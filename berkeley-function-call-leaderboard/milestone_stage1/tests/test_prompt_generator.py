@@ -22,7 +22,7 @@ class QueueClient:
 
 
 class PromptGeneratorTests(unittest.TestCase):
-    def test_prompts_parse_all_three_memory_outputs(self) -> None:
+    def test_prompts_parse_all_memory_outputs(self) -> None:
         client = QueueClient(
             [
                 """{
@@ -46,16 +46,39 @@ class PromptGeneratorTests(unittest.TestCase):
                     "lookup: retrieve a record"
                   ]
                 }""",
-                """<tool_summary>
-                  <operations>
-                    <operation type="EDIT" insight_id="1">
-                      <content>Verify the exact record identity.</content>
-                    </operation>
-                  </operations>
+                """<trajectory_summary>
+                  <analysis>The exact record was successfully inspected.</analysis>
+                  <insights>
+                    <insight>Verify exact object identity.</insight>
+                  </insights>
+                  <rules>
+                    <rule>
+                      <condition>When inspecting a record by identifier.</condition>
+                      <action>Use the exact identifier and inspect the result.</action>
+                      <reason>This prevents reading the wrong record.</reason>
+                    </rule>
+                  </rules>
                   <checklist>
                     <item>record identity confirmed</item>
                   </checklist>
-                </tool_summary>""",
+                </trajectory_summary>""",
+                """<tool_summary_update target_edge_id="e_m0_m1_0">
+                  <insight_operations>
+                    <operation type="REFINE" insight_id="1">
+                      <content>Verify the exact record identity.</content>
+                    </operation>
+                  </insight_operations>
+                  <rule_operations>
+                    <operation type="ADD">
+                      <condition>When inspecting a record by identifier.</condition>
+                      <action>Use the exact identifier and inspect the result.</action>
+                      <reason>This prevents reading the wrong record.</reason>
+                    </operation>
+                  </rule_operations>
+                  <checklist>
+                    <item>record identity confirmed</item>
+                  </checklist>
+                </tool_summary_update>""",
             ]
         )
         generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
@@ -74,21 +97,32 @@ class PromptGeneratorTests(unittest.TestCase):
             observation,
             "record 7 has been read",
         )
-        update = generator.update_tool_summary(
-            ToolSummary.from_dict(
-                {
-                    "key_insights": [
-                        {
-                            "id": 1,
-                            "content": "Verify the record identity.",
-                        }
-                    ]
-                }
-            ),
+        existing = ToolSummary.from_dict(
+            {
+                "key_insights": [
+                    {
+                        "id": 1,
+                        "content": "Verify the record identity.",
+                    }
+                ]
+            }
+        )
+        trajectory_summary = generator.write_trajectory_summary(
             {"tool_calls": observation.tool_calls},
             True,
             source_milestone="initial",
             target_milestone=milestone,
+        )
+        update = generator.merge_tool_summary(
+            trajectory_summary=trajectory_summary,
+            all_tool_summaries=[
+                {
+                    "edge_id": "e_m0_m1_0",
+                    "target": True,
+                    "tool_summary": existing.__dict__,
+                }
+            ],
+            target_edge_id="e_m0_m1_0",
         )
 
         parsed_milestone = json.loads(milestone)
@@ -104,14 +138,18 @@ class PromptGeneratorTests(unittest.TestCase):
             ["lookup: retrieve a record"],
         )
         self.assertEqual(
-            update["operations"],
+            update["insight_operations"],
             [
                 {
-                    "operation": "EDIT",
+                    "operation": "REFINE",
                     "insight_id": 1,
                     "content": "Verify the exact record identity.",
                 }
             ],
+        )
+        self.assertEqual(
+            update["rule_operations"][0]["action"],
+            "Use the exact identifier and inspect the result.",
         )
         self.assertEqual(update["checklist"], ["record identity confirmed"])
         self.assertIn("lookup(record_id=7)", client.requests[0][1])
@@ -123,7 +161,11 @@ class PromptGeneratorTests(unittest.TestCase):
         )
         self.assertIn("【Available Functions】", client.requests[1][1])
         self.assertIn("Return XML only", client.requests[2][0])
-        self.assertIn("<tool_summary>", client.requests[2][0])
+        self.assertIn("<trajectory_summary>", client.requests[2][0])
+        self.assertNotIn("Existing Tool Summary", client.requests[2][0])
+        self.assertIn("All Tool Summaries", client.requests[3][0])
+        self.assertIn("e_m0_m1_0", client.requests[3][0])
+        self.assertIn("<tool_summary_update", client.requests[3][0])
 
     def test_no_new_milestone_marker_is_preserved(
         self,
@@ -150,48 +192,81 @@ class PromptGeneratorTests(unittest.TestCase):
         client = QueueClient(
             [
                 """```xml
-                <tool_summary>
-                  <operations />
+                <trajectory_summary>
+                  <analysis>Authorization was not confirmed.</analysis>
+                  <insights />
+                  <rules>
+                    <rule>
+                      <condition>When authorization is unconfirmed.</condition>
+                      <action>Avoid mutation; instead confirm authorization.</action>
+                      <reason>Unauthorized mutation fails validation.</reason>
+                    </rule>
+                  </rules>
                   <checklist>
                     <item>authorization &amp; scope confirmed</item>
                   </checklist>
-                </tool_summary>
-                ```"""
+                </trajectory_summary>
+                ```""",
+                """<tool_summary_update target_edge_id="e_account">
+                  <insight_operations />
+                  <rule_operations>
+                    <operation type="ADD">
+                      <condition>When authorization is unconfirmed.</condition>
+                      <action>Avoid mutation; instead confirm authorization.</action>
+                      <reason>Unauthorized mutation fails validation.</reason>
+                    </operation>
+                  </rule_operations>
+                  <checklist>
+                    <item>authorization &amp; scope confirmed</item>
+                  </checklist>
+                </tool_summary_update>""",
             ]
         )
         generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
 
-        update = generator.update_tool_summary(
-            ToolSummary(),
+        summary = generator.write_trajectory_summary(
             {"tool_results": [["authorization error"]]},
             False,
             "authorization was not confirmed",
-            source_milestone="account selected",
-            target_milestone="account updated",
-            ground_truth_trajectory={
+            {
+                "trajectory_id": "gt_turn_0",
                 "tool_calls": [["authorize(account_id='7')"]],
                 "tool_results": [["authorization confirmed"]],
                 "state_before": {"authorized": False},
                 "state_after": {"authorized": True},
             },
+            source_milestone="account selected",
+            target_milestone="account updated",
+        )
+        update = generator.merge_tool_summary(
+            summary,
+            [
+                {
+                    "edge_id": "e_account",
+                    "target": True,
+                    "tool_summary": ToolSummary().__dict__,
+                }
+            ],
+            "e_account",
         )
 
-        self.assertEqual(update["operations"], [])
+        self.assertEqual(update["insight_operations"], [])
         self.assertEqual(
             update["checklist"],
             ["authorization & scope confirmed"],
         )
         self.assertIn("failure", client.requests[0][1])
         self.assertIn("authorization was not confirmed", client.requests[0][1])
-        self.assertIn(
-            "Ground-Truth Successful Trajectory for the Same Turn",
-            client.requests[0][1],
-        )
         self.assertIn("authorize(account_id='7')", client.requests[0][1])
-        self.assertIn("execution trajectory failed", client.requests[0][0])
-        self.assertIn("earliest causal divergence", client.requests[0][0])
-        self.assertIn("not a mandatory tool sequence", client.requests[0][0])
         self.assertIn("【Trajectory Outcome】\nfailure", client.requests[0][1])
+        self.assertIn(
+            "The supplied trajectory failed",
+            client.requests[0][0],
+        )
+        self.assertIn("Ground-Truth Successful Trajectory", client.requests[0][1])
+        self.assertIn("gt_turn_0", client.requests[0][1])
+        self.assertIn("Locate the Breakpoint", client.requests[0][0])
+        self.assertIn("All Tool Summaries", client.requests[1][0])
 
 
 if __name__ == "__main__":

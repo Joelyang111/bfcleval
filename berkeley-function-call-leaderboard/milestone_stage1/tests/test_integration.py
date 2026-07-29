@@ -54,16 +54,44 @@ class FailOnceThenGroundTruthAgent(AgentPolicy):
         )
 
 
-class CapturingMemoryGenerator(RuleBasedMemoryGenerator):
+class CapturingRuleBasedMemoryGenerator(RuleBasedMemoryGenerator):
     def __init__(self) -> None:
-        self.failure_ground_truth: list[dict] = []
+        self.failure_references: list[dict | None] = []
+        self.merge_contexts: list[list[dict]] = []
 
-    def update_tool_summary(self, *args, **kwargs):
-        if len(args) >= 3 and not args[2]:
-            reference = kwargs.get("ground_truth_trajectory")
-            if reference is not None:
-                self.failure_ground_truth.append(reference)
-        return super().update_tool_summary(*args, **kwargs)
+    def write_trajectory_summary(
+        self,
+        trajectory,
+        trajectory_success,
+        failure_reason=None,
+        reference_successful_trajectory=None,
+        *,
+        source_milestone,
+        target_milestone,
+    ):
+        if not trajectory_success:
+            self.failure_references.append(reference_successful_trajectory)
+        return super().write_trajectory_summary(
+            trajectory,
+            trajectory_success,
+            failure_reason,
+            reference_successful_trajectory,
+            source_milestone=source_milestone,
+            target_milestone=target_milestone,
+        )
+
+    def merge_tool_summary(
+        self,
+        trajectory_summary,
+        all_tool_summaries,
+        target_edge_id,
+    ):
+        self.merge_contexts.append(all_tool_summaries)
+        return super().merge_tool_summary(
+            trajectory_summary,
+            all_tool_summaries,
+            target_edge_id,
+        )
 
 
 class BFCLIntegrationTests(unittest.TestCase):
@@ -133,13 +161,13 @@ class BFCLIntegrationTests(unittest.TestCase):
 
     def test_failed_turn_updates_the_selected_edge(self) -> None:
         graph, config = self.build_graph()
+        generator = CapturingRuleBasedMemoryGenerator()
         selected_edge = next(
             edge
             for edge in graph.data.edges.values()
             if edge.source == "m0"
         )
         selected_edge.target = "m2"
-        generator = CapturingMemoryGenerator()
         runner = EpisodeRunner(
             self.case,
             graph,
@@ -171,6 +199,30 @@ class BFCLIntegrationTests(unittest.TestCase):
             episode.turns[0].memory_update["trajectory_outcome"],
             "failure",
         )
+        reference = generator.failure_references[0]
+        self.assertEqual(reference["trajectory_id"], "gt_turn_0")
+        self.assertEqual(
+            episode.turns[0].memory_update["reference_trajectory_id"],
+            "gt_turn_0",
+        )
+        self.assertEqual(
+            sum(
+                int(item["target"])
+                for item in generator.merge_contexts[0]
+            ),
+            1,
+        )
+        self.assertTrue(
+            all(
+                "tool_summary" in item
+                for item in generator.merge_contexts[0]
+            )
+        )
+        self.assertIn(
+            "trajectory_summary",
+            episode.turns[0].memory_update,
+        )
+        self.assertIn("merge_update", episode.turns[0].memory_update)
         with tempfile.TemporaryDirectory() as temp_dir:
             graph_path = Path(temp_dir) / "graph.json"
             graph.save(graph_path)
@@ -193,8 +245,6 @@ class BFCLIntegrationTests(unittest.TestCase):
                 "failure_trajectory_ids"
             ],
         )
-        self.assertEqual(len(generator.failure_ground_truth), 1)
-        reference = generator.failure_ground_truth[0]
         self.assertEqual(reference["turn_index"], 0)
         self.assertEqual(
             reference["tool_calls"],

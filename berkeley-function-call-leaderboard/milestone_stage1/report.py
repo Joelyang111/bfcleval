@@ -195,7 +195,7 @@ def _parallel_edge_count(graph: GraphStore) -> int:
 
 
 def _operation_counts(graph: GraphStore) -> dict[str, int]:
-    counts = {"KEEP": 0, "ADD": 0, "EDIT": 0}
+    counts = {"KEEP": 0, "ADD": 0, "REFINE": 0, "EDIT": 0}
     for edge in graph.data.edges.values():
         for version in edge.versions:
             operations = [

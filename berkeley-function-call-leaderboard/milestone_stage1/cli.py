@@ -14,7 +14,6 @@ from .graph_store import GraphStore
 from .gt_builder import GroundTruthGraphBuilder
 from .memory_generator import build_memory_generator
 from .report import write_reports
-from .schemas import dataclass_to_dict
 from .utils import append_jsonl
 
 

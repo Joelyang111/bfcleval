@@ -198,18 +198,20 @@ class GraphStore:
         trajectory_success: bool,
         operation: str,
         reason: str,
+        reference_trajectory_id: str = "",
+        trajectory_summary: dict[str, Any] | None = None,
+        merge_update: dict[str, Any] | None = None,
     ) -> EdgeMemory:
-        prefix = f"e_{source}_{target}_"
-        index = 0
-        while f"{prefix}{index}" in self.data.edges:
-            index += 1
-        edge_id = f"{prefix}{index}"
+        edge_id = self.next_edge_id(source, target)
         version = EdgeVersion(
             version=1,
             operation=operation,
             tool_summary=deepcopy(tool_summary),
             trajectory_id=trajectory_id,
             reason=reason,
+            reference_trajectory_id=reference_trajectory_id,
+            trajectory_summary=deepcopy(trajectory_summary or {}),
+            merge_update=deepcopy(merge_update or {}),
         )
         edge = EdgeMemory(
             edge_id=edge_id,
@@ -230,6 +232,13 @@ class GraphStore:
         self.data.edges[edge_id] = edge
         return edge
 
+    def next_edge_id(self, source: str, target: str) -> str:
+        prefix = f"e_{source}_{target}_"
+        index = 0
+        while f"{prefix}{index}" in self.data.edges:
+            index += 1
+        return f"{prefix}{index}"
+
     def update_edge(
         self,
         edge: EdgeMemory,
@@ -238,6 +247,9 @@ class GraphStore:
         trajectory_success: bool,
         operation: str,
         reason: str,
+        reference_trajectory_id: str = "",
+        trajectory_summary: dict[str, Any] | None = None,
+        merge_update: dict[str, Any] | None = None,
     ) -> EdgeMemory:
         trajectory_ids = (
             edge.success_trajectory_ids
@@ -255,6 +267,9 @@ class GraphStore:
                 tool_summary=deepcopy(tool_summary),
                 trajectory_id=trajectory_id,
                 reason=reason,
+                reference_trajectory_id=reference_trajectory_id,
+                trajectory_summary=deepcopy(trajectory_summary or {}),
+                merge_update=deepcopy(merge_update or {}),
             )
         )
         return edge
@@ -299,6 +314,11 @@ def _edge_from_dict(raw: dict[str, Any]) -> EdgeMemory:
             tool_summary=_tool_summary_from_dict(item["tool_summary"]),
             trajectory_id=item["trajectory_id"],
             reason=item.get("reason", ""),
+            reference_trajectory_id=item.get(
+                "reference_trajectory_id", ""
+            ),
+            trajectory_summary=item.get("trajectory_summary", {}),
+            merge_update=item.get("merge_update", {}),
         )
         for item in values.get("versions", [])
     ]
