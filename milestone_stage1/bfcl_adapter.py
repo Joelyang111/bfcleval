@@ -278,20 +278,23 @@ class BFCLSession:
         calls = self.case.answer["ground_truth"][turn_index]
         return execute_call_strings(calls, self.gt_instances)
 
-    def matching_gt_nodes(
-        self, checkpoint_nodes: dict[int, str]
-    ) -> list[str]:
-        """Return nodes whose official BFCL GT state equals the model state."""
+    def gt_node_state_matches(
+        self,
+        node_id: str,
+        checkpoint_nodes: dict[int, str],
+    ) -> bool:
+        """Check the embedding-selected node with the official state checker."""
 
-        matches: list[str] = []
-        for checkpoint_index, node_id in checkpoint_nodes.items():
+        for checkpoint_index, checkpoint_node_id in checkpoint_nodes.items():
+            if checkpoint_node_id != node_id:
+                continue
             gt_instances = self._gt_state_checkpoints.get(checkpoint_index)
             if gt_instances is None:
                 continue
             result = state_checker(self.model_instances, gt_instances)
-            if result.get("valid") and node_id not in matches:
-                matches.append(node_id)
-        return matches
+            if result.get("valid"):
+                return True
+        return False
 
     def commit_model_turn(
         self, model_result_steps: list[list[str]]

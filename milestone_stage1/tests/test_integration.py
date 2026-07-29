@@ -3,13 +3,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from milestone_stage1.agents import (
     AgentPolicy,
     AgentTurnOutput,
     ScriptedAgent,
 )
-from milestone_stage1.bfcl_adapter import load_case
+from milestone_stage1.bfcl_adapter import BFCLSession, load_case
 from milestone_stage1.config import ExperimentConfig
 from milestone_stage1.embedding import HashingEmbedder
 from milestone_stage1.episode_runner import EpisodeRunner
@@ -94,8 +95,20 @@ class BFCLIntegrationTests(unittest.TestCase):
             sum(len(edge.versions) for edge in graph.data.edges.values()),
             initial_versions,
         )
+        self.assertTrue(episodes[0].turns[0].memory_retrieval["enabled"])
+        self.assertEqual(
+            episodes[0].turns[0].memory_update["status"],
+            "updated",
+        )
         self.assertFalse(
-            any(node.failures for node in graph.data.nodes.values())
+            graph.data.failed_trajectories
+        )
+        self.assertTrue(
+            all(
+                turn.match.selection_basis == "situation_edge_retrieval"
+                for episode in episodes
+                for turn in episode.turns
+            )
         )
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -106,8 +119,14 @@ class BFCLIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(loaded.data.edges), len(graph.data.edges))
 
-    def test_failed_turn_is_stored_on_last_node(self) -> None:
+    def test_failed_turn_updates_the_selected_edge(self) -> None:
         graph, config = self.build_graph()
+        selected_edge = next(
+            edge
+            for edge in graph.data.edges.values()
+            if edge.source == "m0"
+        )
+        selected_edge.target = "m2"
         runner = EpisodeRunner(
             self.case,
             graph,
@@ -118,11 +137,45 @@ class BFCLIntegrationTests(unittest.TestCase):
         episode = runner.run_episode(0)
         self.assertFalse(episode.success)
         self.assertEqual(episode.first_failure_turn, 0)
-        self.assertEqual(len(graph.data.nodes["m0"].failures), 1)
+        self.assertEqual(len(graph.data.failed_trajectories), 1)
+        failure = graph.data.failed_trajectories[
+            "failure_0_0_attempt_0"
+        ]
+        self.assertEqual(failure.source_node, "m0")
+        self.assertEqual(failure.target_node, "m2")
+        edge = graph.data.edges[episode.turns[0].edge_id]
+        self.assertIn(
+            failure.trajectory_id,
+            edge.failure_trajectory_ids,
+        )
         self.assertEqual(episode.turns[0].attempt_count, 1)
         self.assertFalse(episode.turns[0].step_limit_reached)
+        self.assertEqual(
+            episode.turns[0].memory_update["status"],
+            "updated",
+        )
+        self.assertEqual(
+            episode.turns[0].memory_update["trajectory_outcome"],
+            "failure",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            graph_path = Path(temp_dir) / "graph.json"
+            graph.save(graph_path)
+            loaded = GraphStore.load(
+                graph_path, graph.embedder, config.thresholds
+            )
+            self.assertEqual(
+                loaded.data.failed_trajectories[
+                    failure.trajectory_id
+                ].target_node,
+                "m2",
+            )
+            self.assertIn(
+                failure.trajectory_id,
+                loaded.data.edges[edge.edge_id].failure_trajectory_ids,
+            )
 
-    def test_failed_attempt_is_injected_and_same_turn_can_recover(
+    def test_failed_attempt_updates_edge_and_same_turn_can_recover(
         self,
     ) -> None:
         graph, config = self.build_graph()
@@ -140,10 +193,16 @@ class BFCLIntegrationTests(unittest.TestCase):
         self.assertTrue(episode.success)
         self.assertIsNone(episode.first_failure_turn)
         self.assertEqual(episode.turns[0].attempt_count, 2)
-        self.assertEqual(len(graph.data.nodes["m0"].failures), 1)
+        self.assertEqual(len(graph.data.failed_trajectories), 1)
+        self.assertIn(
+            "Do not advance on unsupported assumptions",
+            agent.memory_texts[1] or "",
+        )
         self.assertIn(
             "failure_0_0_attempt_0",
-            agent.memory_texts[1] or "",
+            episode.turns[0].memory_retrieval[
+                "failure_trajectory_ids"
+            ],
         )
 
     def test_sensitive_state_is_redacted(self) -> None:
@@ -180,6 +239,46 @@ class BFCLIntegrationTests(unittest.TestCase):
             case, graph, RuleBasedMemoryGenerator(), config
         ).run_episode(0)
         self.assertTrue(result.success)
+
+    def test_successful_turn_follows_the_situation_selected_edge(self) -> None:
+        graph, config = self.build_graph()
+        config.mode = "baseline"
+        graph.thresholds.situation_retrieval = -1.0
+        first_edge = next(
+            edge
+            for edge in graph.data.edges.values()
+            if edge.source == "m0"
+        )
+        first_edge.target = "m2"
+
+        def milestone_ranking_must_not_run(*_args, **_kwargs):
+            raise AssertionError(
+                "Online milestone ranking must not control navigation."
+            )
+
+        graph.rank_milestones_by_embedding = milestone_ranking_must_not_run
+        with patch.object(
+            BFCLSession,
+            "gt_node_state_matches",
+            side_effect=AssertionError(
+                "BFCL must validate the active turn, not a milestone node."
+            ),
+        ):
+            episode = EpisodeRunner(
+                self.case,
+                graph,
+                RuleBasedMemoryGenerator(),
+                config,
+            ).run_episode(0)
+
+        self.assertTrue(episode.turns[0].success)
+        self.assertEqual(episode.turns[0].expected_target, "m1")
+        self.assertEqual(episode.turns[0].matched_target, "m2")
+        self.assertEqual(
+            episode.turns[0].match.selection_basis,
+            "situation_edge_retrieval",
+        )
+        self.assertEqual(episode.first_failure_turn, 1)
 
 
 if __name__ == "__main__":

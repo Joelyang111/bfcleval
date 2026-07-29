@@ -10,11 +10,12 @@ This package implements the stage-1 experiment described in the project notes:
 - store a Situation Summary and Tool Summary on each edge;
 - permit parallel edges between the same node pair when their situations differ;
 - run the same case repeatedly while keeping graph memory between episodes;
-- filter milestone candidates with the official BFCL state checker, then use
-  embedding only to disambiguate multiple state-equivalent nodes;
-- update an edge only after BFCL turn validation and correct graph selection;
-- store each failed attempt on the last confirmed milestone node and, by
-  default, start the next episode immediately.
+- select the nearest outgoing edge by Situation Summary and inject that edge's
+  Tool Summary;
+- validate the current BFCL turn, then navigate to the selected edge's target;
+- evolve an edge's Tool Summary from both successful and failed trajectories;
+- associate each failed attempt with the situation-selected transition edge
+  and, by default, start the next episode immediately.
 
 The package imports BFCL datasets, backend classes, and official state/response
 checkers. It does not modify BFCL source files.
@@ -25,23 +26,31 @@ checkers. It does not modify BFCL source files.
    validation. Online milestone extraction receives the agent's actual calls.
 2. Milestones are generated once per user turn, not per tool step.
 3. `NO_NEW_MILESTONE` is represented by a self-loop.
-4. BFCL GT state equality is the hard milestone filter. Embedding never admits
-   a node rejected by the BFCL state checker.
-5. A successful trajectory updates an existing edge only when its Situation
-   Summary has cosine similarity at least `situation_merge`; otherwise a new
-   parallel edge is created.
-6. A failed attempt is stored on the current node. By default it ends the
-   episode; setting `terminate_on_first_failure=false` enables same-turn
-   retries within the cumulative BFCL step limit.
+4. Online milestone text is trajectory evidence, not a navigation key. Before
+   execution, Situation Summary similarity selects one of the current node's
+   outgoing edges. The immutable turn timeline supplies the target milestone
+   to the Situation Summary prompt; it is used to generate
+   `pending_objective` and is not emitted as a summary field.
+5. A trajectory updates an existing edge only when its Situation Summary has
+   cosine similarity at least `situation_merge`; otherwise it creates a
+   parallel edge.
+6. A failed attempt is stored on the selected transition edge and immediately
+   evolves that edge's Tool Summary through XML `ADD`/`EDIT` operations. By
+   default it ends the episode; setting `terminate_on_first_failure=false`
+   enables same-turn retries with the updated summary.
 7. Every episode resets the BFCL environment and chat state. Only graph memory
    persists.
+8. BFCL validates the active turn's calls, state, and response. On success,
+   graph navigation follows the situation-selected edge target; if no edge
+   passes retrieval, the immutable GT timeline target is the fallback.
 
 ## Providers
 
 The default memory generator uses an OpenAI-compatible LLM:
 
 - `generator.provider=openai_compatible`
-- `embedding.provider=hash`
+- `embedding.provider=sentence_transformers`
+- `embedding.model=all-MiniLM-L6-v2`
 - `agent.provider=gt`
 
 Real experiments should use semantic providers:
@@ -68,8 +77,8 @@ Real experiments should use semantic providers:
 }
 ```
 
-`sentence_transformers` is also supported as an optional local embedding
-provider.
+The default embedding model runs locally and produces normalized
+384-dimensional vectors.
 
 ## Build the ground-truth graph
 

@@ -100,46 +100,23 @@ class GraphStore:
             raise ValueError("Timeline entries must be added in turn order.")
         self.data.timeline.append(entry)
 
-    def match_milestone_gt_first(
+    def rank_milestones_by_embedding(
         self,
         current_node: str,
         milestone_text: str,
-        gt_candidate_ids: list[str],
     ) -> MilestoneMatch:
-        """Select only among nodes accepted by the BFCL state checker.
+        """Select the nearest milestone before any GT state validation."""
 
-        GT state equality is the hard filter. Embedding is used only when
-        multiple graph nodes represent the same validated BFCL state.
-        """
-
-        candidates = [
-            node_id
-            for node_id in dict.fromkeys(gt_candidate_ids)
-            if node_id in self.data.nodes
-        ]
-        if not candidates:
+        if not self.data.nodes:
             return MilestoneMatch(
-                result="NO_GT_STATE_MATCH",
+                result="NO_MILESTONE_NODES",
                 matched_node=None,
                 scores={},
                 best_score=0.0,
                 margin=0.0,
                 update_eligible=False,
                 gt_candidates=[],
-                selection_basis="bfcl_gt_state",
-            )
-
-        if len(candidates) == 1:
-            matched = candidates[0]
-            return MilestoneMatch(
-                result="GT_SINGLE_MATCH",
-                matched_node=matched,
-                scores={matched: 1.0},
-                best_score=1.0,
-                margin=1.0,
-                update_eligible=matched != current_node,
-                gt_candidates=candidates,
-                selection_basis="bfcl_gt_state",
+                selection_basis="embedding",
             )
 
         comparison_text = (
@@ -152,22 +129,22 @@ class GraphStore:
             node_id: cosine_similarity(
                 online_embedding, self.data.nodes[node_id].embedding
             )
-            for node_id in candidates
+            for node_id in self.data.nodes
         }
         ordered = sorted(
             scores.items(), key=lambda item: item[1], reverse=True
         )
         matched, best_score = ordered[0]
-        second_score = ordered[1][1]
+        second_score = ordered[1][1] if len(ordered) > 1 else 0.0
         return MilestoneMatch(
-            result="GT_MULTI_MATCH_EMBEDDING",
+            result="EMBEDDING_NEAREST",
             matched_node=matched,
             scores=scores,
             best_score=best_score,
             margin=best_score - second_score,
             update_eligible=matched != current_node,
-            gt_candidates=candidates,
-            selection_basis="bfcl_gt_state_then_embedding",
+            gt_candidates=[],
+            selection_basis="embedding",
         )
 
     def retrieve_edge(
@@ -218,6 +195,7 @@ class GraphStore:
         situation: SituationSummary,
         tool_summary: ToolSummary,
         trajectory_id: str,
+        trajectory_success: bool,
         operation: str,
         reason: str,
     ) -> EdgeMemory:
@@ -240,7 +218,12 @@ class GraphStore:
             situation_summary=situation,
             situation_embedding=self.embedder.embed(situation.retrieval_text()),
             tool_summary=tool_summary,
-            success_trajectory_ids=[trajectory_id],
+            success_trajectory_ids=(
+                [trajectory_id] if trajectory_success else []
+            ),
+            failure_trajectory_ids=(
+                [] if trajectory_success else [trajectory_id]
+            ),
             support_count=1,
             versions=[version],
         )
@@ -252,11 +235,17 @@ class GraphStore:
         edge: EdgeMemory,
         tool_summary: ToolSummary,
         trajectory_id: str,
+        trajectory_success: bool,
         operation: str,
         reason: str,
     ) -> EdgeMemory:
-        if trajectory_id not in edge.success_trajectory_ids:
-            edge.success_trajectory_ids.append(trajectory_id)
+        trajectory_ids = (
+            edge.success_trajectory_ids
+            if trajectory_success
+            else edge.failure_trajectory_ids
+        )
+        if trajectory_id not in trajectory_ids:
+            trajectory_ids.append(trajectory_id)
             edge.support_count += 1
         edge.tool_summary = tool_summary
         edge.versions.append(
@@ -270,8 +259,8 @@ class GraphStore:
         )
         return edge
 
-    def add_failure(self, node_id: str, failure: FailureTrajectory) -> None:
-        self.data.nodes[node_id].failures.append(failure)
+    def add_failure(self, failure: FailureTrajectory) -> None:
+        self.data.failed_trajectories[failure.trajectory_id] = failure
 
     def add_success(self, success: SuccessTrajectory) -> None:
         self.data.successful_trajectories[success.trajectory_id] = success
@@ -288,7 +277,9 @@ def _success_from_dict(raw: dict[str, Any]) -> SuccessTrajectory:
 
 
 def _failure_from_dict(raw: dict[str, Any]) -> FailureTrajectory:
-    return FailureTrajectory(**raw)
+    values = dict(raw)
+    values.setdefault("target_node", values.get("source_node", ""))
+    return FailureTrajectory(**values)
 
 
 def _tool_summary_from_dict(raw: dict[str, Any]) -> ToolSummary:
@@ -333,6 +324,14 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
         trajectory_id: _success_from_dict(item)
         for trajectory_id, item in raw.get("successful_trajectories", {}).items()
     }
+    failures = {
+        trajectory_id: _failure_from_dict(item)
+        for trajectory_id, item in raw.get("failed_trajectories", {}).items()
+    }
+    for node in nodes.values():
+        for failure in node.failures:
+            failures.setdefault(failure.trajectory_id, failure)
+        node.failures.clear()
     return MilestoneGraphData(
         case_id=raw["case_id"],
         embedding_provider=raw["embedding_provider"],
@@ -341,5 +340,6 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
         edges=edges,
         timeline=timeline,
         successful_trajectories=successes,
+        failed_trajectories=failures,
         metadata=raw.get("metadata", {}),
     )

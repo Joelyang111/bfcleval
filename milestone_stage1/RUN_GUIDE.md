@@ -63,7 +63,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-如果需要本地 sentence-transformers embedding，额外安装：
+默认 embedding 使用本地 sentence-transformers 模型；如果没有通过项目依赖安装，请执行：
 
 ```bash
 python3 -m pip install sentence-transformers
@@ -88,11 +88,11 @@ OK
 这些测试不调用真实模型 API，主要检查：
 
 - GT milestone 图构建；
-- BFCL GT-first 状态匹配；
-- 多个等价状态节点的 embedding 消歧；
+- Situation Summary 在当前节点全部出边中的检索；
+- BFCL 当前 turn 验证后沿所选边导航；
 - 自环节点；
 - 相同情景更新边和不同情景新增平行边；
-- 失败轨迹写入当前节点；
+- 成功和失败轨迹通过 `ADD/EDIT` 演化对应边的 Tool Summary；
 - 同一个 BFCL turn 内失败后重试；
 - 报告和图数据的基本结构。
 
@@ -108,11 +108,13 @@ milestone_stage1/config.example.json
 
 ```text
 generator.provider = openai_compatible
-embedding.provider = hash
+embedding.provider = sentence_transformers
+embedding.model = all-MiniLM-L6-v2
 agent.provider = gt
 ```
 
-默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary。
+默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary，并使用本地
+`all-MiniLM-L6-v2` 生成 384 维归一化 embedding。
 
 主要参数：
 
@@ -136,7 +138,7 @@ agent.provider = gt
 
 - `episodes`：重复运行同一 BFCL case 的次数；
 - `mode`：`baseline`、`milestone_only` 或 `full`；
-- `failure_memories_per_prompt`：每次提示最多注入多少条最近失败轨迹；
+- `failure_memories_per_prompt`：旧版节点级失败注入的兼容配置，当前边级学习流程不再使用；
 - `terminate_on_first_failure=true`：一次失败后立即结束当前 episode，开始下一轮；
 - `situation_merge`：新成功情景与已有边情景的合并阈值；
 - `situation_retrieval`：执行前检索边时的最低情景相似度；
@@ -337,27 +339,29 @@ python3 -m milestone_stage1.cli \
 每个 BFCL user turn 的流程为：
 
 ```text
-检索当前节点出发的 Situation/Tool Summary
+使用 timeline target milestone 生成 pending_objective
+    ↓
+对当前节点的全部出边计算 Situation Summary 相似度
+    ↓
+选择最相似出边并取得该边 Tool Summary
     ↓
 模型执行工具
     ↓
-BFCL 官方 state/response checker
+生成 online milestone，作为轨迹证据
     ↓
-用 state_checker 查找状态相同的 GT milestone
-    ├── 1 个：直接选择
-    ├── 多个：embedding 最高者
-    └── 0 个：NO_GT_STATE_MATCH
+BFCL 校验当前 turn 自己的 state/response
     ↓
 BFCL 是否成功？
-    ├── 成功：进入下一 turn；milestone 选对时才允许更新边
+    ├── 成功：沿所选边转移到 edge.target，并允许 full 组更新边
     └── 失败：
-          失败轨迹写入最后确认节点
+          失败轨迹关联到所选边并更新该边 Tool Summary
           保留原目标边、环境状态和模型上下文
-          注入新增失败轨迹并重试同一 turn
+          注入更新后的 Tool Summary 并重试同一 turn
           达到 BFCL 累计步数上限才结束 episode
 ```
 
-任务成功率只使用 BFCL checker。Milestone 匹配只控制节点选择和边更新。
+任务成功率只使用 BFCL checker。Situation Summary 出边检索控制 Tool Summary
+选择和图导航；online milestone 不再参与节点匹配。
 
 ## 12. 输出文件
 
@@ -382,7 +386,7 @@ OUTPUT_DIR/
 - `episode_metrics.csv`：每个 episode 的结果、滚动正确率、尝试次数和步数；
 - `episode_traces.jsonl`：每个 turn 的调用、匹配与 BFCL 验证详情；
 - `graph.json`：实验结束后的 milestone 图和边版本；
-- `failure_trajectories.jsonl`：写入节点的失败尝试；
+- `failure_trajectories.jsonl`：按 source/target 边记录的失败尝试；
 - `edge_metrics.csv`：每条边的支持次数、版本和成功失败统计；
 - `learning_curve.svg`：十轮滚动正确率曲线。
 
@@ -430,7 +434,8 @@ CLI 为防止覆盖实验结果，会拒绝已有目录。更换名称：
 
 ### 为什么失败后没有立即结束
 
-`terminate_on_first_failure` 默认是 `true`。失败轨迹会写入当前节点，然后立即结束当前 episode，下一轮再注入该失败经验。
+`terminate_on_first_failure` 默认是 `true`。失败轨迹会更新本轮所选边的 Tool Summary，
+然后立即结束当前 episode；下一轮检索到该边时会使用演化后的摘要。
 
 如果需要在同一 BFCL turn 内继续重试，可以在配置中显式设置：
 
@@ -449,10 +454,11 @@ CLI 为防止覆盖实验结果，会拒绝已有目录。更换名称：
 
 允许更新边 =
     BFCL checker 通过
-    且 GT-first milestone 最终选择 expected target
+    且已通过 Situation Summary 确定所选出边
 ```
 
-多个 GT 节点状态相同时，如果 embedding 选择了错误节点，本轮仍计为任务成功，但不会更新错误边。
+如果没有边通过检索阈值，本轮不注入 Tool Summary；BFCL 成功后使用不可变
+timeline target 作为导航 fallback，并可据此创建或更新对应情景边。
 
 ## 14. 推荐的正式实验顺序
 

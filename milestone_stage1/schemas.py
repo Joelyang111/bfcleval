@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -11,22 +12,21 @@ NO_NEW_MILESTONE = "NO_NEW_MILESTONE"
 class SituationSummary:
     user_goal: str = ""
     current_stage: str = ""
-    current_environment: str = ""
-    available_evidence: str = ""
+    current_environment: list[str] = field(default_factory=list)
     pending_objective: str = ""
-    constraints: str = ""
-    notes: str = ""
+    constraints: list[str] = field(default_factory=list)
+    available_tools: list[str] = field(default_factory=list)
 
     def retrieval_text(self) -> str:
         return "\n".join(
             [
                 f"User Goal: {self.user_goal}",
                 f"Current Stage: {self.current_stage}",
-                f"Current Environment: {self.current_environment}",
-                f"Available Evidence: {self.available_evidence}",
+                "Current Environment: "
+                + "; ".join(self.current_environment),
                 f"Pending Objective: {self.pending_objective}",
-                f"Constraints: {self.constraints}",
-                f"Notes: {self.notes}",
+                "Constraints: " + "; ".join(self.constraints),
+                "Available Tools: " + "; ".join(self.available_tools),
             ]
         )
 
@@ -36,34 +36,99 @@ class SituationSummary:
             "User Goal": "user_goal",
             "Current Stage": "current_stage",
             "Current Environment": "current_environment",
-            "Available Evidence": "available_evidence",
             "Pending Objective": "pending_objective",
             "Constraints": "constraints",
-            "Notes": "notes",
+            "Available Tools": "available_tools",
         }
         normalized = {aliases.get(key, key): value for key, value in raw.items()}
-        return cls(
-            **{
-                name: str(normalized.get(name, ""))
-                for name in cls.__dataclass_fields__
-            }
+        current_environment = _normalized_string_list(
+            normalized.get("current_environment")
         )
+        # Preserve useful retrieval content when loading graphs written with
+        # the former seven-field Situation Summary schema.
+        current_environment.extend(
+            f"Available evidence: {item}"
+            for item in _normalized_string_list(
+                normalized.get("available_evidence")
+            )
+            if f"Available evidence: {item}" not in current_environment
+        )
+        available_tools = _normalized_string_list(
+            normalized.get("available_tools")
+        )
+        legacy_notes = _normalized_string_list(normalized.get("notes"))
+        for note in legacy_notes:
+            prefix = "available functions:"
+            if note.lower().startswith(prefix):
+                available_tools.extend(
+                    item.strip()
+                    for item in note[len(prefix) :].split(",")
+                    if item.strip()
+                )
+        return cls(
+            user_goal=str(normalized.get("user_goal", "")).strip(),
+            current_stage=_normalized_stage(
+                normalized.get("current_stage", "")
+            ),
+            current_environment=sorted(set(current_environment)),
+            pending_objective=str(
+                normalized.get("pending_objective", "")
+            ).strip(),
+            constraints=_normalized_string_list(
+                normalized.get("constraints")
+            ),
+            available_tools=sorted(set(available_tools)),
+        )
+
+
+def _normalized_string_list(value: Any) -> list[str]:
+    values = value if isinstance(value, list) else [value]
+    return sorted(
+        {
+            str(item).strip()
+            for item in values
+            if item is not None and str(item).strip()
+        }
+    )
+
+
+def _normalized_stage(value: Any) -> str:
+    return re.sub(
+        r"[^a-z0-9]+",
+        "_",
+        str(value).strip().lower(),
+    ).strip("_")
 
 
 @dataclass
 class ToolSummary:
-    key_insights: list[dict[str, str]] = field(default_factory=list)
+    key_insights: list[dict[str, Any]] = field(default_factory=list)
     checklist: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "ToolSummary":
         raw = raw or {}
-        insights = []
+        insights: list[dict[str, Any]] = []
+        used_ids: set[int] = set()
+        next_id = 1
         for item in raw.get("key_insights", []):
             if isinstance(item, str):
-                insights.append({"content": item})
+                content = item
+                insight_id = next_id
             elif isinstance(item, dict) and item.get("content"):
-                insights.append({"content": str(item["content"])})
+                content = str(item["content"])
+                try:
+                    insight_id = int(item.get("id", next_id))
+                except (TypeError, ValueError):
+                    insight_id = next_id
+            else:
+                continue
+            while insight_id <= 0 or insight_id in used_ids:
+                insight_id = next_id
+                next_id += 1
+            insights.append({"id": insight_id, "content": content})
+            used_ids.add(insight_id)
+            next_id = max(next_id, insight_id + 1)
         return cls(
             key_insights=insights,
             checklist=[str(item) for item in raw.get("checklist", [])],
@@ -110,6 +175,7 @@ class FailureTrajectory:
     episode_index: int
     turn_index: int
     source_node: str
+    target_node: str
     current_query: list[dict[str, Any]]
     tool_calls: list[list[str]]
     tool_results: list[list[str]]
@@ -131,6 +197,8 @@ class MilestoneNode:
     milestone_text: str
     embedding: list[float]
     source: str = "bfcl_gt"
+    # Legacy load-only field; new failures are stored on edges and in
+    # MilestoneGraphData.failed_trajectories.
     failures: list[FailureTrajectory] = field(default_factory=list)
 
 
@@ -152,6 +220,7 @@ class EdgeMemory:
     situation_embedding: list[float]
     tool_summary: ToolSummary
     success_trajectory_ids: list[str] = field(default_factory=list)
+    failure_trajectory_ids: list[str] = field(default_factory=list)
     support_count: int = 0
     versions: list[EdgeVersion] = field(default_factory=list)
 
@@ -174,6 +243,7 @@ class MilestoneGraphData:
     edges: dict[str, EdgeMemory] = field(default_factory=dict)
     timeline: list[TurnTimelineEntry] = field(default_factory=list)
     successful_trajectories: dict[str, SuccessTrajectory] = field(default_factory=dict)
+    failed_trajectories: dict[str, FailureTrajectory] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -186,7 +256,7 @@ class MilestoneMatch:
     margin: float
     update_eligible: bool = False
     gt_candidates: list[str] = field(default_factory=list)
-    selection_basis: str = "bfcl_gt_state"
+    selection_basis: str = "situation_edge_retrieval"
 
 
 @dataclass
@@ -209,6 +279,8 @@ class EpisodeTurnResult:
     attempt_count: int = 1
     query_steps: int = 0
     step_limit_reached: bool = False
+    memory_retrieval: dict[str, Any] = field(default_factory=dict)
+    memory_update: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

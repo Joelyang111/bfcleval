@@ -9,7 +9,8 @@
 
 milestone 的粒度是 **一个 user turn 对应一个 milestone 判断**，不是每次工具调用对应一个 milestone。
 
-任务成功与否只使用 BFCL 官方 ground truth checker 判断。Embedding 只用于 milestone 定位、导航和边更新，不作为任务成功指标。
+任务成功与否只使用 BFCL 官方 ground truth checker 判断。Embedding 用于
+Situation Summary 出边检索和边合并，不作为任务成功指标。
 
 ---
 
@@ -28,12 +29,21 @@ milestone 的粒度是 **一个 user turn 对应一个 milestone 判断**，不�
   "state_before": "当前轮执行前的 BFCL state_info",
   "state_after": "当前轮执行后的 BFCL state_info",
   "tool_calls": "BFCL ground_truth 中的工具调用",
-  "tool_results": "BFCL role=tool 的工具返回结果",
-  "available_functions": "当前轮可以使用的函数"
+  "tool_results": "BFCL role=tool 的工具返回结果"
 }
 ```
 
 GT 建图阶段的 `tool_calls` 使用 BFCL ground truth；在线执行阶段则必须使用模型实际产生的工具调用。
+
+有新进展时输出固定 JSON：
+
+```json
+{
+  "stage": "简短的 snake_case 阶段名",
+  "progress": ["此前已完成且仍有效的前提，以及本轮新完成或确认的进展"],
+  "current_state": ["执行后的当前环境状态"]
+}
+```
 
 如果本轮产生了新的关键状态，则建立新 milestone 节点：
 
@@ -80,14 +90,18 @@ m0 → m1 → m2 → m2 → m3 → m4
 
 Situation Summary 描述走这条边之前的情景，包括：
 
-- 当前用户请求；
-- 当前 milestone；
-- 已经完成的 milestone；
-- 执行前环境状态；
-- 当前可用工具；
-- 与工具选择有关的限制条件。
+- `user_goal`：当前 turn 的具体目标；
+- `current_stage`：执行前所处的宏观阶段；
+- `current_environment`：与当前 turn 有关的已确认环境事实；
+- `pending_objective`：这条边需要立即完成的目标；
+- `constraints`：当前 turn 的显式要求与限制；
+- `available_tools`：与完成该目标有关的工具及其简短能力。
 
-Situation Summary 使用执行前信息生成，不能把 `state_after` 或已经观察到的成功结果泄漏到检索条件中。
+生成 Prompt 额外接收 `target_milestone`，并主要根据它生成
+`pending_objective`；`target_milestone` 本身不出现在 Situation Summary
+输出中。其余内容来自已有 Situation Summary、历史 milestone、
+`state_before`、对话历史、当前用户请求和可用函数，不能使用
+`state_after`、tool results 或已经观察到的成功结果。
 
 ### 3.2 Tool Summary
 
@@ -134,9 +148,8 @@ m1 -- 情景B + 工具经验B --> m2
 
 - 提供当前 milestone；
 - 检索并提供匹配边的 Tool Summary；
-- 提供当前节点上相关的历史失败经验；
-- 成功轨迹可以更新边；
-- 失败轨迹保存在最后确认的节点。
+- 成功轨迹可以通过 `ADD/EDIT` 更新边；
+- 失败轨迹关联到所选边，并将可复用的避免失败知识写入 Tool Summary。
 
 三个实验组必须使用不同的输出目录。不能把 full 实验已经更新过的图交给 baseline 或 milestone-only。
 
@@ -170,7 +183,12 @@ m1 -- 情景B + 工具经验B --> m2
 
 ### 6.2 检索当前情景对应的边
 
-根据当前用户请求、`state_before`、已有 milestone 和可用函数生成在线 Situation Summary。
+根据当前用户请求、`state_before`、已有 milestone、当前 turn 的
+`target_milestone` 和可用函数生成在线 Situation Summary。
+
+当前 BFCL 实验从不可变 timeline 的目标节点取得该
+`target_milestone`。因此这里评估的是“已知目标状态时，从当前节点的
+全部出边中检索最合适的执行情景”，不是未知目标条件下的纯预测。
 
 将该 Summary 与所有从 `mi` 出发的边进行 embedding 比较，选择最符合当前情景的边。
 
@@ -192,8 +210,10 @@ full:
     当前 milestone
     目标 milestone
     检索边的 Tool Summary
-    当前节点上的相关失败经验
 ```
+
+失败经验不会以原始轨迹单独注入。失败轨迹先被归纳为可复用的
+`ADD/EDIT` insight 和 checklist，再通过更新后的 Tool Summary 注入。
 
 ### 6.4 模型执行工具
 
@@ -221,159 +241,90 @@ full:
   "state_before": "模型执行前的 BFCL 状态",
   "state_after": "模型实际执行后的 BFCL 状态",
   "tool_calls": "模型实际工具调用",
-  "tool_results": "模型实际工具返回结果",
-  "available_functions": "当前轮可用函数"
+  "tool_results": "模型实际工具返回结果"
 }
 ```
 
-online milestone 表达的是模型实际完成了什么，不能使用 GT 工具调用替代模型调用。
+online milestone 使用与 GT milestone 相同的四字段 JSON。它表达模型实际完成了
+什么，不能使用 GT 工具调用替代模型调用。
 
 ---
 
-## 8. 先进行 BFCL GT 状态验证，再使用 embedding 消歧
+## 8. Situation Summary 选边，边决定导航
 
-online milestone 不再直接与固定的 `mi`、`mi+1`、`mi+2` 做阈值匹配。
+在线执行不再使用 online milestone 与全图节点做 embedding 匹配。新的顺序为：
 
-新的选择顺序为：
-
-1. 使用 BFCL 官方 `state_checker`，将模型当前真实环境状态与已经建立的各个 GT milestone 状态比较。
-2. 删除所有未通过 BFCL 状态验证的节点。
-3. 如果没有状态相同的节点，返回 `NO_GT_STATE_MATCH`。
-4. 如果只有一个状态相同节点，直接选择该节点，不使用 embedding 阈值。
-5. 如果存在多个状态相同节点，才计算 online milestone 与这些节点的 embedding，相似度最高者胜出。
+1. 执行前生成 Situation Summary。
+2. 只在当前 `current_node` 的全部出边中计算 Situation Summary cosine。
+3. 选择相似度最高且达到 `situation_retrieval` 阈值的边。
+4. 将该边的 Tool Summary 注入 agent。
+5. agent 执行当前 BFCL turn。
+6. BFCL 使用当前 `turn_index` 自己的 state/response checker 验证。
+7. 验证成功后沿所选边转移到 `edge.target`。
 
 ```text
-模型当前真实状态
+current_node 的全部出边
+    ↓ Situation Summary cosine
+最相似 edge
     ↓
-BFCL state_checker
+edge.tool_summary → agent
     ↓
-GT 状态相同节点集合
-    ├── 0 个：NO_GT_STATE_MATCH
-    ├── 1 个：直接选择
-    └── 多个：embedding 最高者
+执行并验证当前 BFCL turn
+    ├── 成功：current_node = edge.target
+    └── 失败：保持 current_node
 ```
 
-多个 milestone 可能具有相同 BFCL 状态，例如：
-
-- 自环前后状态没有改变；
-- 不同 turn 只产生了响应，没有改变持久环境；
-- stateless function 场景；
-- 不同语义阶段恰好对应相同的可观察状态。
-
-在这些情况下，embedding 只负责在 BFCL 已经认可的等价状态中进行语义消歧。Embedding 不能把 BFCL checker 判定为不同状态的节点加入候选集合。
-
-原有的 `stay_absolute`、`next_absolute`、`skip_absolute`、`update_absolute` 和相应 margin 已从当前配置删除。现在只保留 Situation Summary 检索与边合并所需的相似度参数。
+online milestone 仍然在执行后生成，但只作为成功/失败轨迹的语义证据和日志，
+不再控制节点选择、BFCL 状态校验或图导航。
 
 ---
 
-## 9. BFCL 官方验证与 milestone 匹配分离
+## 9. BFCL 官方验证与边导航分离
 
-每轮执行结束后分别计算两个结果：
+每轮分别保留：
 
 ```text
 bfcl_success
-    BFCL 官方 state/response checker 是否通过
+    当前 BFCL turn 的 state/response checker 是否通过
 
-milestone_match
-    BFCL 状态相同的节点中最终选择了哪个节点
+edge_selection
+    当前情景从 current_node 的所有出边中选择了哪一条
 ```
 
-最终任务正确率只由 `bfcl_success` 决定。
-
-milestone 匹配结果只决定：
-
-- 图导航是否可信；
-- 是否允许更新边；
-- 是否记录 milestone 定位异常。
-
-两者不能合并成同一个 `turn_success`。
+最终任务正确率只由 `bfcl_success` 决定。边选择决定本轮注入的 Tool Summary、
+成功后转移到哪个 milestone，以及成功经验更新到哪一对 source/target。
 
 ---
 
-## 10. 没有 GT 状态相同 milestone 时的处理
+## 10. 无边和失败时的处理
 
-“没有匹配到”现在只表示：模型当前状态与所有已建立 GT milestone 状态均不相同。
+如果没有出边或最高相似度低于检索阈值，本轮不注入 Tool Summary。为了让不完整图
+仍可运行，BFCL 验证成功后使用不可变 GT timeline 的 target 作为导航 fallback。
 
-此时匹配结果记为：
+如果 BFCL 验证失败：
 
-```text
-NO_GT_STATE_MATCH
-matched_node = null
-```
+1. 不移动当前节点；
+2. 将失败轨迹关联到本轮选择的 `source → transition_target` 边；
+3. 根据失败原因和可观察证据更新该边的 Tool Summary；
+4. 配置允许时，保留当前环境和上下文并重试同一个 BFCL turn。
 
-同时保留：
+如果所选边的 target 与 timeline expected target 不同，本轮 BFCL 结果仍只反映当前
+turn 是否完成；导航会忠实地沿所选边前进，下一 turn 的 source guard 会暴露错误路由。
 
-- online milestone 原文；
-- BFCL GT 状态比较结果；
-- BFCL checker 结果；
-- 实际工具调用和状态变化。
-
-### 10.1 BFCL 成功，但 milestone 没有匹配
-
-处理原则：
-
-1. 本轮仍计为任务成功；
-2. 不更新边，因为无法可靠确定应把经验写到哪条边；
-3. 将样本记录为 `milestone_unmatched`，用于检查 GT 状态索引；
-4. 实验控制器根据 BFCL 已验证的 GT turn，将当前位置同步到该轮 expected target；
-5. 下一轮继续执行，不终止 episode。
-
-这里的 GT 同步只发生在实验控制器内部，用来恢复图位置，不把 GT 工具调用或答案提供给 agent。
-
-因为 BFCL turn validation 自身包含状态检查，这种组合正常情况下不应出现；若出现，通常表示 GT 状态索引或节点映射存在实现问题。
-
-### 10.2 BFCL 失败，并且 milestone 没有匹配
-
-处理原则：
-
-1. 当前尝试验证失败，但不会立即终止整个 episode；
-2. 不更新正向边；
-3. 将本次失败轨迹保存在最后一个确认节点 `mi`；
-4. 当前节点不前进，并继续使用此前的 `mi → target` 边；
-5. 重新生成 memory prompt，使其同时包含原 Tool Summary 和刚新增的失败轨迹；
-6. 保留当前环境状态和 agent 上下文，继续完成同一个 BFCL user turn；
-7. 只有累计达到 BFCL 官方步数上限仍未通过时，才终止 episode。
-
-### 10.3 BFCL 成功，但 milestone 匹配到错误节点
-
-这也是 milestone 定位异常：
-
-1. 本轮任务仍计为成功；
-2. 不按错误匹配结果更新边；
-3. 记录 `milestone_mismatch`；
-4. 由实验控制器同步到 BFCL GT 对应的 expected target；
-5. 下一轮继续。
-
-### 10.4 BFCL 失败，但状态匹配到某个已有节点
-
-这通常表示模型仍停留在某个已有 GT 状态，但没有完成当前 turn 的目标：
-
-1. 本轮任务失败；
-2. 不更新边；
-3. 不移动当前确认节点；
-4. 将轨迹作为失败经验保存在 `mi`。
-
-这一步可以防止错误轨迹污染边知识。
-
-四种情况汇总如下：
-
-| BFCL checker | milestone 定位 | 任务指标 | 图位置 | 更新边 |
-|---|---|---|---|---|
-| 成功 | 正确匹配 | 成功 | 前进到 GT target | 满足更新阈值时允许 |
-| 成功 | 无匹配/错误选择 | 成功 | teacher-sync 到 GT target | 不允许 |
-| 失败 | 匹配到某个 GT 状态 | 当前尝试失败 | 保持最后确认节点并重试 | 不允许 |
-| 失败 | `NO_GT_STATE_MATCH` | 当前尝试失败 | 保持最后确认节点并重试 | 不允许 |
+| BFCL checker | 出边检索 | 图位置 | 更新边 |
+|---|---|---|---|
+| 成功 | 选中边 | 转移到 `edge.target` | full 模式允许 |
+| 成功 | 无边 | fallback 到 timeline target | full 模式允许创建/更新 |
+| 失败 | 选中边或 fallback target | 保持当前节点 | 更新边的失败知识 |
 
 ---
 
-## 11. 成功轨迹如何更新边
+## 11. 轨迹如何更新边
 
-只有 full 模式下的轨迹才可能更新图，并且必须同时满足：
+只有 full 模式下的轨迹才会演化边知识。
 
-1. BFCL 官方 checker 通过；
-2. milestone 正确匹配 expected target；
-
-BFCL 状态验证已经成为硬门槛，因此不再使用原有的 `update_absolute` 和 `update_margin`。如果多个 GT 状态相同节点经 embedding 消歧后选错 expected target，则本轮仍算 BFCL 成功，但不更新边。
+成功轨迹和失败轨迹都使用已选择的 `transition_target`；没有检索到边时使用
+timeline fallback target。
 
 满足这些条件后，比较新 Situation Summary 与同 source、target 已有边的 Situation Summary。
 
@@ -387,9 +338,25 @@ situation_merge = 0.90
 
 如果相似度不低于 `0.90`，更新已有边的 Tool Summary：
 
-- `KEEP`：已有经验已经足够；
-- `REFINE`：修正、重写或提高已有经验的准确性；
-- `ADD`：增加新的有效工具经验。
+- `ADD`：增加新的可复用 insight，并分配稳定 ID；
+- `EDIT`：通过 `insight_id` 修正或增强已有 insight；
+- 空 operations：已有 insight 不需要改变，但仍返回完整 checklist。
+
+Tool Summary 更新由模型以 XML 返回：
+
+```xml
+<tool_summary>
+  <operations>
+    <operation type="ADD"><content>...</content></operation>
+    <operation type="EDIT" insight_id="1"><content>...</content></operation>
+  </operations>
+  <checklist>
+    <item>...</item>
+  </checklist>
+</tool_summary>
+```
+
+milestone 和 Situation Summary 仍使用 JSON；只有 Tool Summary 演化输出使用 XML。
 
 同时记录：
 
@@ -409,16 +376,20 @@ situation_merge = 0.90
 
 ---
 
-## 12. 失败轨迹如何保存
+## 12. 失败轨迹如何保存和学习
 
-BFCL 验证失败时，失败轨迹保存在最后确认 milestone 节点，而不是模型预测到的节点。
+BFCL 验证失败时，失败轨迹记录明确的 `source_node` 和
+`target_node=transition_target`，并保存到图的全局 `failed_trajectories`。
+其 ID 同时挂到对应边的 `failure_trajectory_ids`。
 
 例如，模型从 `m0` 出发后仍处在某个已有状态，但没有达到当前 BFCL turn 的 expected target：
 
 ```text
 m0
-├── 正确边：真正到达 m1 的经验
-└── 失败经验：看似到达 m1、实际状态错误的操作
+└── 目标边 m0 → m1
+    ├── 成功轨迹 ID
+    ├── 失败轨迹 ID
+    └── 由正反证据共同演化的 Tool Summary
 ```
 
 保存内容包括：
@@ -428,22 +399,23 @@ m0
 - 模型实际工具调用；
 - 工具返回结果；
 - online milestone；
-- milestone 匹配分数；
+- Situation 出边检索分数；
 - BFCL 失败原因。
 
-失败保存后不会立刻结束当前 episode。系统重新构造 memory：
+当配置允许同 turn 重试时，系统重新构造 memory：
 
 ```text
 当前确认节点 mi
-    + 原有 mi → target 边的 Tool Summary
-    + mi 节点上刚新增的失败轨迹
+    + 已吸收失败经验的 mi → transition_target Tool Summary
 ```
 
 随后让 agent 继续同一个 user turn。模型状态和上下文保留，因此可以利用已经完成的部分工作进行纠错，而不是从头执行。
 
 整个 turn 的模型查询次数使用累计预算，重试不会刷新预算。当前代码直接采用 BFCL 官方 `MAXIMUM_STEP_LIMIT=20` 的边界行为，即最多使用索引 `0..20` 的 21 次查询机会。达到上限仍未通过 BFCL checker 时，才把该 turn 记为最终失败并终止 episode。
 
-`terminate_on_first_failure` 的默认值为 `true`。首次失败会结束当前 episode，并在下一轮使用已记录的失败轨迹；如需在同一 turn 内继续重试，可显式设为 `false`。
+`terminate_on_first_failure` 的默认值为 `true`。首次失败会先完成边级
+Tool Summary 更新，再结束当前 episode；如需在同一 turn 内立即使用更新后的摘要
+继续重试，可显式设为 `false`。
 
 ---
 
@@ -459,10 +431,9 @@ m0
 - 每轮 BFCL 正确率；
 - 滚动正确率；
 - 首次失败发生在哪一轮；
-- milestone 正确匹配率；
-- `NO_GT_STATE_MATCH` 比例；
-- milestone 错误匹配率；
-- teacher-sync 次数；
+- Situation 出边路由与 timeline target 的一致率；
+- 无可检索边的比例；
+- 错误出边路由次数；
 - 每个 turn 的尝试次数；
 - 达到 BFCL 步数上限的次数；
 - 边数量；
@@ -474,7 +445,8 @@ m0
 - token 使用量；
 - 推理延迟。
 
-其中 BFCL 正确率是主要任务指标；milestone 匹配率和 `NO_GT_STATE_MATCH` 比例是导航模块指标，二者应分别报告。
+其中 BFCL 正确率是主要任务指标；Situation 出边路由一致率是导航模块指标，
+二者应分别报告。
 
 ---
 
@@ -485,7 +457,7 @@ m0
 1. `milestone_only` 前几个 episode 的 BFCL 正确率是否高于 baseline，验证 milestone 提示本身是否有用。
 2. full 组后期 BFCL 正确率是否高于前期，验证边更新和失败经验是否有效。
 3. full 是否优于 milestone-only，验证提升是否来自可学习的边知识，而不只是 milestone 文本。
-4. 多个 GT 等价状态下的 milestone 消歧错误是否随着 prompt 和 embedding 改进而下降。
+4. 多条出边下的 Situation 路由错误是否随着 prompt 和 embedding 改进而下降。
 5. 错误但语义相似的轨迹是否都被 BFCL checker 阻止，避免错误边知识自我强化。
 
 不能预设“前十轮一定低、后面一定高”。正确做法是运行固定数量 episode 后，根据学习曲线和置信区间验证这一假设。
@@ -511,20 +483,18 @@ BFCL GT 回放
     ↓
 agent 执行当前 user turn
     ↓
-先执行 BFCL 官方 state/response 验证
+生成 online milestone，仅保存为轨迹证据
     ↓
-使用 state_checker 找到状态相同的 GT milestone
-    ├── 一个：直接选择
-    ├── 多个：用 online milestone embedding 取最高者
-    └── 没有：NO_GT_STATE_MATCH
+执行当前 BFCL turn 的官方 state/response validation
     ↓
 BFCL turn 是否成功？
     ├── 成功：
-    │       进入下一 turn；milestone 选对时允许更新边
+    │       沿检索边转移到 edge.target
+    │       full 模式允许更新该 source/target 的边知识
     └── 失败：
-            在当前节点新增失败轨迹
+            将失败轨迹写入所选边并演化 Tool Summary
             保留原目标边、模型状态和上下文
-            注入更新后的失败记忆并重试同一 turn
+            注入更新后的 Tool Summary 并重试同一 turn
             达到 BFCL 步数上限仍失败才终止 episode
     ↓
 重复 episode

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import is_dataclass
 from pathlib import Path
@@ -129,6 +130,91 @@ def parse_json_object(text: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("Expected a JSON object.")
     return parsed
+
+
+def _parse_xml_root(text: str, expected_tag: str) -> ET.Element:
+    """Parse one XML document, tolerating an optional Markdown XML fence."""
+
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(
+            r"^```(?:xml)?\s*",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        root = ET.fromstring(cleaned.strip())
+    except ET.ParseError as exc:
+        raise ValueError(
+            f"Invalid {expected_tag} XML output: {exc}"
+        ) from exc
+    if root.tag != expected_tag:
+        raise ValueError(
+            f"Expected root <{expected_tag}>, received <{root.tag}>."
+        )
+    return root
+
+
+def _child_text(root: ET.Element, tag: str) -> str:
+    matches = root.findall(tag)
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one <{tag}> element.")
+    return "".join(matches[0].itertext()).strip()
+
+
+def parse_tool_summary_update_xml(text: str) -> dict[str, Any]:
+    root = _parse_xml_root(text, "tool_summary")
+    if [child.tag for child in root] != ["operations", "checklist"]:
+        raise ValueError(
+            "Tool Summary XML must contain <operations> then <checklist>."
+        )
+
+    operations_element = root.find("operations")
+    checklist_element = root.find("checklist")
+    assert operations_element is not None
+    assert checklist_element is not None
+
+    operations: list[dict[str, Any]] = []
+    for element in operations_element:
+        if element.tag != "operation":
+            raise ValueError(
+                "Only <operation> elements are allowed in <operations>."
+            )
+        operation = element.get("type", "").upper()
+        if operation not in {"ADD", "EDIT"}:
+            raise ValueError(
+                f"Invalid Tool Summary operation: {operation}"
+            )
+        content = _child_text(element, "content")
+        if not content:
+            raise ValueError(
+                "Tool Summary operation is missing content."
+            )
+        item: dict[str, Any] = {
+            "operation": operation,
+            "content": content,
+        }
+        if operation == "EDIT":
+            try:
+                item["insight_id"] = int(element.attrib["insight_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "EDIT operation is missing an integer insight_id."
+                ) from exc
+        operations.append(item)
+
+    checklist: list[str] = []
+    for element in checklist_element:
+        if element.tag != "item":
+            raise ValueError(
+                "Only <item> elements are allowed in <checklist>."
+            )
+        content = "".join(element.itertext()).strip()
+        if content:
+            checklist.append(content)
+    return {"operations": operations, "checklist": checklist}
 
 
 def write_json(path: str | Path, value: Any) -> None:
