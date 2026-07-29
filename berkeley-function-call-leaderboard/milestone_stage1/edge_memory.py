@@ -48,6 +48,7 @@ class EdgeMemoryManager:
         self,
         failure: FailureTrajectory,
         situation: SituationSummary,
+        ground_truth_trajectory: dict[str, Any],
     ) -> EdgeUpdateResult:
         result = self._record_trajectory(
             source=failure.source_node,
@@ -57,6 +58,7 @@ class EdgeMemoryManager:
             trajectory_success=False,
             failure_reason=_failure_reason(failure),
             situation=situation,
+            ground_truth_trajectory=ground_truth_trajectory,
         )
         self.graph.add_failure(failure)
         return result
@@ -71,6 +73,7 @@ class EdgeMemoryManager:
         trajectory_success: bool,
         situation: SituationSummary,
         failure_reason: str | None = None,
+        ground_truth_trajectory: dict[str, Any] | None = None,
     ) -> EdgeUpdateResult:
         existing, similarity = self.graph.find_situation_edge(
             source, target, situation
@@ -89,6 +92,7 @@ class EdgeMemoryManager:
             failure_reason,
             source_milestone=source_text,
             target_milestone=target_text,
+            ground_truth_trajectory=ground_truth_trajectory,
         )
         summary = apply_tool_summary_update(prior_summary, update)
         operations = update["operations"]
@@ -174,7 +178,13 @@ def apply_tool_summary_update(
 
 def _failure_reason(failure: FailureTrajectory) -> str:
     validation = failure.bfcl_validation
-    for key in ("failure_reason", "reason", "error", "message"):
+    for key in (
+        "failure_reason",
+        "reason",
+        "error",
+        "error_message",
+        "message",
+    ):
         if validation.get(key):
             return str(validation[key])
     return "BFCL turn validation failed."

@@ -89,6 +89,7 @@ The Tool Summary contains reusable procedural knowledge for moving from the sour
 }
 
 Do not summarize the supplied trajectory. Extract knowledge that remains useful across different tools and execution orders.
+For failed updates, a successful Ground-Truth Trajectory for the same turn is also provided as diagnostic evidence.
 
 Key Insights:
 - explain high-level principles that make the transition reliable;
@@ -130,14 +131,22 @@ Use it as positive evidence for this milestone transition. Identify:
 Use EDIT when the trajectory exposes a missing condition or makes an existing insight more general. Use ADD only for a new reusable principle. Do not infer a condition merely because an action was attempted; it must be supported by tool results or state changes."""
 
 
-TOOL_SUMMARY_FAILURE_PROMPT = """The supplied trajectory failed.
+TOOL_SUMMARY_FAILURE_PROMPT = """The supplied execution trajectory failed. A successful Ground-Truth Trajectory for the same turn is also supplied as diagnostic evidence.
 
-Use the Existing Tool Summary as the positive baseline. Compare the failed trajectory and failure reason against it to identify:
-- a checklist condition that was missing, unverified, or contradicted;
-- an incorrect decision pattern that conflicts with reliable knowledge;
-- a reusable failure-avoidance principle.
+Compare the two trajectories before updating the Tool Summary:
+1. Infer the intended transition from the request, source milestone, and target milestone.
+2. Preserve any prefix of the failed trajectory whose tool results or observable state changes are consistent with the intended transition.
+3. Find the earliest causal divergence that explains the failure. Check for a wrong or missing function, argument name/value/type/destination, prerequisite, ordering constraint, unnecessary action, unsupported assumption, output transformation, or missing verification.
+4. Contrast the observable effects of that divergence with the successful reference: tool results and state before/after are stronger evidence than surface-level call similarity.
+5. Convert only the causal difference into a concise, reusable decision principle and observable checklist condition.
 
-Do not describe the failure or copy failed calls. Convert the contrast into reusable avoidance knowledge. Use EDIT when an existing insight is incomplete or insufficiently robust, and ADD only for a distinct reusable principle. Preserve conditions already supported by positive evidence and add only observable conditions needed to prevent recurrence."""
+The Ground-Truth Trajectory is a diagnostic reference, not a mandatory tool sequence. Different calls or ordering are valid when they satisfy the same request and observable postconditions. Do not add an insight when the difference is merely stylistic or both approaches are observably valid.
+
+Use EDIT when an existing insight is related but missing the condition needed to prevent this failure. Use ADD only for a distinct reusable principle not already represented. Preserve supported existing knowledge. Do not copy either trajectory's call sequence, invent unavailable evidence, or overfit to task-specific names and values.
+
+The resulting Tool Summary must be usable by an execution-time agent. Never mention ground truth, golden answers, validators, checkers, hidden state, trajectory comparison, or the fact that a previous attempt failed. State the insight directly as an actionable principle. When exact output content or format is required, explicitly preserve tool output unchanged unless the request requires a transformation.
+
+Return at most 3 ADD/EDIT operations. Keep the complete checklist concise, deduplicated, and limited to observable transition conditions."""
 
 
 def tool_summary_system_prompt(trajectory_success: bool) -> str:
@@ -161,6 +170,8 @@ def tool_summary_user_prompt(payload: dict) -> str:
         failure_section = f"""
 【Failure Reason】
 {payload.get("failure_reason") or "Not available; use only observable evidence."}
+【Ground-Truth Successful Trajectory for the Same Turn】
+{canonical_json(payload.get("ground_truth_trajectory", {}))}
 """
     return f"""【Source Milestone】
 {payload["source_milestone"]}
