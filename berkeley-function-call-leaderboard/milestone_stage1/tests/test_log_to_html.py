@@ -9,6 +9,10 @@ from milestone_stage1.log_to_html import (
     overall_metrics,
     render_html,
 )
+from milestone_stage1.log_to_html.log_to_html import (
+    _inferred_memory_retrieval,
+    _inferred_memory_update,
+)
 
 
 def run(mode: str, successes: list[bool]) -> RunData:
@@ -138,6 +142,70 @@ class LogToHtmlTests(unittest.TestCase):
         self.assertIn("记忆检索所得", output)
         self.assertIn("记忆更新状态", output)
         self.assertIn("do_work()", output)
+
+    def test_reconstructs_edge_level_failure_memory(self) -> None:
+        data = run("full", [False, True])
+        failure_id = "failure_0_0_attempt_0"
+        data.failures = [
+            {
+                "trajectory_id": failure_id,
+                "episode_index": 0,
+                "turn_index": 0,
+                "source_node": "m0",
+                "target_node": "m1",
+            }
+        ]
+        data.graph["edges"] = {
+            "e_m0_m1_0": {
+                "failure_trajectory_ids": [failure_id],
+                "tool_summary": {
+                    "key_insights": [
+                        {
+                            "id": 1,
+                            "content": "Verify authorization.",
+                        }
+                    ],
+                    "checklist": ["authorization confirmed"],
+                },
+                "versions": [
+                    {
+                        "version": 1,
+                        "trajectory_id": failure_id,
+                        "operation": "ADD",
+                        "reason": "failed trajectory",
+                        "tool_summary": {
+                            "key_insights": [
+                                {
+                                    "id": 1,
+                                    "content": "Verify authorization.",
+                                }
+                            ],
+                            "checklist": ["authorization confirmed"],
+                        },
+                    }
+                ],
+            }
+        }
+        failed_turn = data.episodes[0]["turns"][0]
+        failed_turn.pop("memory_update")
+        update = _inferred_memory_update(data, failed_turn, 0, 0)
+
+        self.assertEqual(update["status"], "updated")
+        self.assertEqual(update["trajectory_outcome"], "failure")
+        self.assertEqual(update["edge_id"], "e_m0_m1_0")
+        self.assertEqual(update["failure_trajectory_ids"], [failure_id])
+
+        later_turn = data.episodes[1]["turns"][0]
+        later_turn.pop("memory_retrieval")
+        retrieval = _inferred_memory_retrieval(data, later_turn, 1)
+        self.assertEqual(
+            retrieval["failure_trajectory_ids"],
+            [failure_id],
+        )
+        self.assertEqual(
+            retrieval["tool_summary"]["key_insights"][0]["id"],
+            1,
+        )
 
 
 if __name__ == "__main__":

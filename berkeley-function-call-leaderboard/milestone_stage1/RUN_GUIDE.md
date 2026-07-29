@@ -116,6 +116,9 @@ agent.provider = gt
 默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary，并使用本地
 `all-MiniLM-L6-v2` 生成 384 维归一化 embedding。
 
+结构化输出格式为：milestone 和 Situation Summary 使用 JSON；Tool Summary
+演化使用 XML，解析后以带稳定 insight ID 的结构化数据写入图和 HTML 报告。
+
 主要参数：
 
 ```json
