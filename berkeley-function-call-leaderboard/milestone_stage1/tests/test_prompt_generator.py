@@ -85,13 +85,25 @@ class PromptGeneratorTests(unittest.TestCase):
             "authorization was not confirmed",
             source_milestone="account selected",
             target_milestone="account updated",
+            ground_truth_trajectory={
+                "tool_calls": [["authorize(account_id='7')"]],
+                "tool_results": [["authorization confirmed"]],
+                "state_before": {"authorized": False},
+                "state_after": {"authorized": True},
+            },
         )
 
         self.assertEqual(update["operations"], [])
         self.assertIn("failure", client.requests[0][1])
         self.assertIn("authorization was not confirmed", client.requests[0][1])
-        self.assertIn("supplied trajectory failed", client.requests[0][0])
-        self.assertIn("positive baseline", client.requests[0][0])
+        self.assertIn(
+            "Ground-Truth Successful Trajectory for the Same Turn",
+            client.requests[0][1],
+        )
+        self.assertIn("authorize(account_id='7')", client.requests[0][1])
+        self.assertIn("execution trajectory failed", client.requests[0][0])
+        self.assertIn("earliest causal divergence", client.requests[0][0])
+        self.assertIn("not a mandatory tool sequence", client.requests[0][0])
 
     def test_xml_fences_and_escaped_text_are_parsed(self) -> None:
         client = QueueClient(["""```xml

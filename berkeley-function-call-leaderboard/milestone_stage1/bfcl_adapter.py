@@ -278,6 +278,30 @@ class BFCLSession:
         calls = self.case.answer["ground_truth"][turn_index]
         return execute_call_strings(calls, self.gt_instances)
 
+    def ground_truth_turn_trajectory(
+        self,
+        turn_index: int,
+        current_query: list[dict[str, Any]],
+        available_functions: list[str],
+        tool_results: list[str],
+    ) -> dict[str, Any]:
+        """Return the successful reference trajectory for one GT turn only."""
+
+        before_instances = self._gt_state_checkpoints.get(turn_index - 1)
+        after_instances = self._gt_state_checkpoints.get(turn_index)
+        if before_instances is None or after_instances is None:
+            raise IndexError(f"No GT state checkpoint for turn {turn_index}.")
+        calls = list(self.case.answer["ground_truth"][turn_index])
+        return {
+            "turn_index": turn_index,
+            "current_query": deepcopy(current_query),
+            "state_before": public_state(before_instances),
+            "state_after": public_state(after_instances),
+            "tool_calls": [calls] if calls else [],
+            "tool_results": [list(tool_results)] if calls else [],
+            "available_functions": list(available_functions),
+        }
+
     def gt_node_state_matches(
         self,
         node_id: str,

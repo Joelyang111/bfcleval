@@ -53,6 +53,18 @@ class FailOnceThenGroundTruthAgent(AgentPolicy):
         )
 
 
+class CapturingMemoryGenerator(RuleBasedMemoryGenerator):
+    def __init__(self) -> None:
+        self.failure_ground_truth: list[dict] = []
+
+    def update_tool_summary(self, *args, **kwargs):
+        if len(args) >= 3 and not args[2]:
+            reference = kwargs.get("ground_truth_trajectory")
+            if reference is not None:
+                self.failure_ground_truth.append(reference)
+        return super().update_tool_summary(*args, **kwargs)
+
+
 class BFCLIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -111,10 +123,11 @@ class BFCLIntegrationTests(unittest.TestCase):
 
     def test_failed_turn_updates_the_expected_transition_edge(self) -> None:
         graph, config = self.build_graph()
+        generator = CapturingMemoryGenerator()
         runner = EpisodeRunner(
             self.case,
             graph,
-            RuleBasedMemoryGenerator(),
+            generator,
             config,
             agent_factory=lambda _: ScriptedAgent({}),
         )
@@ -139,6 +152,13 @@ class BFCLIntegrationTests(unittest.TestCase):
             episode.turns[0].memory_update[
                 "failure_trajectory_ids"
             ],
+        )
+        self.assertEqual(len(generator.failure_ground_truth), 1)
+        reference = generator.failure_ground_truth[0]
+        self.assertEqual(reference["turn_index"], 0)
+        self.assertEqual(
+            reference["tool_calls"],
+            [self.case.answer["ground_truth"][0]],
         )
 
     def test_failed_attempt_updates_edge_and_same_turn_can_recover(

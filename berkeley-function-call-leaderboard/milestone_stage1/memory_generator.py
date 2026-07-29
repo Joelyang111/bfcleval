@@ -44,6 +44,7 @@ class MemoryGenerator(ABC):
         *,
         source_milestone: str = "",
         target_milestone: str = "",
+        ground_truth_trajectory: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -91,7 +92,12 @@ class PromptMemoryGenerator(MemoryGenerator):
         *,
         source_milestone: str = "",
         target_milestone: str = "",
+        ground_truth_trajectory: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if not trajectory_success and ground_truth_trajectory is None:
+            raise ValueError(
+                "Failed trajectory updates require a same-turn ground-truth trajectory."
+            )
         payload = {
             "source_milestone": source_milestone,
             "target_milestone": target_milestone,
@@ -99,6 +105,7 @@ class PromptMemoryGenerator(MemoryGenerator):
             "success_or_failure": "success" if trajectory_success else "failure",
             "trajectory": trajectory,
             "failure_reason": failure_reason,
+            "ground_truth_trajectory": ground_truth_trajectory,
         }
         raw = self.client.complete(
             tool_summary_system_prompt(trajectory_success),
@@ -184,6 +191,7 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
         *,
         source_milestone: str = "",
         target_milestone: str = "",
+        ground_truth_trajectory: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if trajectory_success:
             content = (

@@ -83,6 +83,12 @@ class EpisodeRunner:
                 current_node, situation
             )
             gt_outputs = session.execute_gt_turn(turn_index)
+            ground_truth_trajectory = session.ground_truth_turn_trajectory(
+                turn_index,
+                prepared.messages,
+                prepared.available_function_names,
+                gt_outputs,
+            )
             expected_target = timeline.target_node
             selected_edge_id = edge.edge_id if edge is not None else None
             memory_retrieval = {
@@ -351,7 +357,9 @@ class EpisodeRunner:
                         else dataclass_to_dict(ToolSummary())
                     )
                     updated = self.edge_manager.record_failure(
-                        failure, situation
+                        failure,
+                        situation,
+                        ground_truth_trajectory,
                     )
                     selected_edge_id = updated.edge.edge_id
                     latest_version = (
