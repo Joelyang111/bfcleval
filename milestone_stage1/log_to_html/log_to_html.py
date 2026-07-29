@@ -649,13 +649,35 @@ def _inferred_memory_retrieval(
     edge_id = turn.get("edge_id")
     edge = run.graph.get("edges", {}).get(str(edge_id), {}) if edge_id else {}
     source_node = str(turn.get("source_node", ""))
-    limit = int(run.config.get("failure_memories_per_prompt", 2) or 2)
-    failure_ids = [
-        str(item.get("trajectory_id"))
+    failures_by_id = {
+        str(item.get("trajectory_id")): item
         for item in run.failures
-        if int(item.get("episode_index", -1)) < episode_index
-        and str(item.get("source_node", "")) == source_node
-    ][-limit:]
+    }
+    edge_failure_ids = [
+        str(item)
+        for item in edge.get("failure_trajectory_ids", [])
+    ]
+    if edge_failure_ids:
+        failure_ids = [
+            trajectory_id
+            for trajectory_id in edge_failure_ids
+            if trajectory_id in failures_by_id
+            and int(
+                failures_by_id[trajectory_id].get("episode_index", -1)
+            )
+            < episode_index
+        ]
+    else:
+        # Compatibility with old node-scoped failure logs.
+        limit = int(
+            run.config.get("failure_memories_per_prompt", 2) or 2
+        )
+        failure_ids = [
+            str(item.get("trajectory_id"))
+            for item in run.failures
+            if int(item.get("episode_index", -1)) < episode_index
+            and str(item.get("source_node", "")) == source_node
+        ][-limit:]
     return {
         "enabled": run.mode != "baseline",
         "source_node": source_node,
@@ -678,19 +700,58 @@ def _inferred_memory_update(
     payload = turn.get("memory_update")
     if isinstance(payload, dict) and payload:
         return payload
+
+    def update_from_versions(
+        trajectory_ids: list[str],
+        outcome: str,
+    ) -> dict[str, Any] | None:
+        matches = []
+        trajectory_id_set = set(trajectory_ids)
+        for edge_id, edge in run.graph.get("edges", {}).items():
+            versions = edge.get("versions", [])
+            for index, version in enumerate(versions):
+                if str(version.get("trajectory_id")) in trajectory_id_set:
+                    matches.append(
+                        (
+                            int(version.get("version", index + 1) or 0),
+                            str(edge_id),
+                            versions,
+                            index,
+                            version,
+                        )
+                    )
+        if not matches:
+            return None
+        _, edge_id, versions, index, version = max(
+            matches,
+            key=lambda item: item[0],
+        )
+        before = (
+            versions[index - 1].get("tool_summary", {})
+            if index > 0
+            else {}
+        )
+        return {
+            "status": "updated",
+            "eligible": True,
+            "edge_id": edge_id,
+            "summary_operation": version.get("operation"),
+            "trajectory_id": version.get("trajectory_id"),
+            "trajectory_outcome": outcome,
+            "reason": version.get("reason", ""),
+            "tool_summary_before": before,
+            "tool_summary_after": version.get("tool_summary", {}),
+            "failure_trajectory_ids": (
+                trajectory_ids if outcome == "failure" else []
+            ),
+            "reconstructed": True,
+        }
+
     trajectory_id = f"episode_{episode_index}_turn_{turn_index}"
-    for edge_id, edge in run.graph.get("edges", {}).items():
-        for version in edge.get("versions", []):
-            if version.get("trajectory_id") == trajectory_id:
-                return {
-                    "status": "updated",
-                    "eligible": True,
-                    "edge_id": edge_id,
-                    "summary_operation": version.get("operation"),
-                    "reason": version.get("reason", ""),
-                    "tool_summary_after": version.get("tool_summary", {}),
-                    "reconstructed": True,
-                }
+    success_update = update_from_versions([trajectory_id], "success")
+    if success_update is not None:
+        return success_update
+
     failure_ids = [
         str(item.get("trajectory_id"))
         for item in run.failures
@@ -698,6 +759,9 @@ def _inferred_memory_update(
         and int(item.get("turn_index", -1)) == turn_index
     ]
     if failure_ids:
+        failure_update = update_from_versions(failure_ids, "failure")
+        if failure_update is not None:
+            return failure_update
         return {
             "status": "failure_recorded",
             "eligible": False,
@@ -781,7 +845,7 @@ def _render_memory_retrieval(payload: dict[str, Any]) -> str:
         f'<dt>检索节点</dt><dd>{_e(payload.get("source_node") or "—")}</dd>'
         f'<dt>检索 Edge</dt><dd>{_e(payload.get("edge_id") or "未检索到")}</dd>'
         f'<dt>检索相似度</dt><dd>{_e(similarity_text)}</dd>'
-        f'<dt>失败记忆</dt><dd>{_e("、".join(map(str, failures)) or "无")}</dd>'
+        f'<dt>边上失败轨迹</dt><dd>{_e("、".join(map(str, failures)) or "无")}</dd>'
         "</dl>"
         '<div class="subblock"><span>当前 Milestone</span>'
         f'<p>{_e(payload.get("current_milestone") or "—")}</p></div>'
@@ -803,9 +867,19 @@ def _render_memory_update(payload: dict[str, Any]) -> str:
         ("更新 Edge", payload.get("edge_id") or "—"),
         ("图操作", payload.get("graph_operation") or "—"),
         ("摘要操作", payload.get("summary_operation") or "—"),
+        (
+            "轨迹结果",
+            {
+                "success": "成功",
+                "failure": "失败",
+            }.get(
+                str(payload.get("trajectory_outcome")),
+                payload.get("trajectory_outcome") or "—",
+            ),
+        ),
         ("更新原因", payload.get("reason") or "—"),
         (
-            "失败记忆",
+            "边上失败轨迹",
             "、".join(map(str, payload.get("failure_trajectory_ids", []))) or "无",
         ),
     ]

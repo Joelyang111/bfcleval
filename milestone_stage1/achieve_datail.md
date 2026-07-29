@@ -438,7 +438,7 @@ Tool Summary 更新，再结束当前 episode；如需在同一 turn 内立即�
 - 达到 BFCL 步数上限的次数；
 - 边数量；
 - 平行边数量；
-- `KEEP / REFINE / ADD` 次数；
+- `KEEP / ADD / EDIT` 次数；
 - 边版本变化；
 - 成功和失败轨迹数量；
 - 工具调用数量；
