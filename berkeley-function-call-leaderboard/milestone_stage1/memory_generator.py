@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -15,7 +14,11 @@ from .prompts import (
     tool_summary_user_prompt,
 )
 from .schemas import NO_NEW_MILESTONE, SituationSummary, ToolSummary, TurnObservation
-from .utils import canonical_json, parse_json_object
+from .utils import (
+    canonical_json,
+    parse_situation_summary_xml,
+    parse_tool_summary_update_xml,
+)
 
 
 class MemoryGenerator(ABC):
@@ -77,7 +80,7 @@ class PromptMemoryGenerator(MemoryGenerator):
         raw = self.client.complete(
             SITUATION_SYSTEM_PROMPT, situation_user_prompt(payload)
         )
-        return SituationSummary.from_dict(parse_json_object(raw))
+        return SituationSummary.from_dict(parse_situation_summary_xml(raw))
 
     def update_tool_summary(
         self,
@@ -101,7 +104,7 @@ class PromptMemoryGenerator(MemoryGenerator):
             tool_summary_system_prompt(trajectory_success),
             tool_summary_user_prompt(payload),
         )
-        parsed = parse_json_object(raw)
+        parsed = parse_tool_summary_update_xml(raw)
         operations = parsed.get("operations", [])
         checklist = parsed.get("checklist", [])
         if not isinstance(operations, list) or not isinstance(checklist, list):

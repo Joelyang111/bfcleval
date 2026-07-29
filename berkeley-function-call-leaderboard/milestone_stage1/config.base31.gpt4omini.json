@@ -11,7 +11,7 @@
   },
   "generator": {
     "provider": "openai_compatible",
-    "model": "gpt-4o-mini-2024-07-18",
+    "model": "gpt-4o-mini",
     "base_url": "https://zjuapi.com/v1",
     "api_key_env": "OPENAI_API_KEY",
     "temperature": 0.0,
@@ -28,7 +28,7 @@
   },
   "agent": {
     "provider": "model",
-    "model": "gpt-4o-mini-2024-07-18",
+    "model": "gpt-4o-mini",
     "temperature": 0.001,
     "ollama_base_url": "http://127.0.0.1:11434",
     "ollama_num_ctx": 8192,

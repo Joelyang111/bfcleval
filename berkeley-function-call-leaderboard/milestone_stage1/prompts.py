@@ -53,16 +53,18 @@ Your summary will be stored as memory and later retrieved through semantic simil
 The goal is not to summarize the conversation. Compress the execution state into the information required for choosing the next action.
 Depend on the existing situation summary, current environment state, conversation history, previously completed milestones, current request, and available functions.
 Preserve stable context, generalize trajectory-specific descriptions, and do not infer unsupported facts.
-Return JSON only with exactly these keys:
-{
-  "user_goal": "...",
-  "current_stage": "...",
-  "current_environment": "...",
-  "available_evidence": "...",
-  "pending_objective": "...",
-  "constraints": "...",
-  "notes": "..."
-}"""
+Return XML only, using exactly this structure:
+<situation>
+  <user_goal>...</user_goal>
+  <current_stage>...</current_stage>
+  <current_environment>...</current_environment>
+  <available_evidence>...</available_evidence>
+  <pending_objective>...</pending_objective>
+  <constraints>...</constraints>
+  <notes>...</notes>
+</situation>
+Do not include Markdown fences or text outside the root <situation> element.
+Escape XML-reserved characters in text values when necessary."""
 
 
 def situation_user_prompt(payload: dict) -> str:
@@ -172,7 +174,19 @@ The updated Tool Summary should become:
 - more robust
 - more reusable
 - better at preventing future failures
-Return JSON only."""
+Return XML only, using this structure:
+<tool_summary>
+  <operations>
+    <operation type="ADD"><content>...</content></operation>
+    <operation type="EDIT" insight_id="1"><content>...</content></operation>
+  </operations>
+  <checklist>
+    <item>...</item>
+  </checklist>
+</tool_summary>
+Use only ADD or EDIT for the operation type. EDIT operations must include an integer insight_id.
+Do not include Markdown fences or text outside the root <tool_summary> element.
+Escape XML-reserved characters in text values when necessary."""
 
 
 TOOL_SUMMARY_SUCCESS_PROMPT = """The supplied trajectory succeeded.
@@ -248,13 +262,15 @@ Update the Tool Summary.
 
 Output format:
 
-{{
-    "operations": [
-        {{"operation": "ADD", "content": "..."}},
-        {{"operation": "EDIT", "insight_id": 1, "content": "..."}}
-    ],
-    "checklist": ["..."]
-}}"""
+<tool_summary>
+  <operations>
+    <operation type="ADD"><content>...</content></operation>
+    <operation type="EDIT" insight_id="1"><content>...</content></operation>
+  </operations>
+  <checklist>
+    <item>...</item>
+  </checklist>
+</tool_summary>"""
 
 
 MEMORY_INJECTION_SYSTEM_PROMPT = """You are currently executing a tool-use task.

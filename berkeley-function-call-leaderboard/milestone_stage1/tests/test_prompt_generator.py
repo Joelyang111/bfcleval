@@ -21,22 +21,22 @@ class PromptGeneratorTests(unittest.TestCase):
         client = QueueClient(
             [
                 "The requested record has been confirmed and remains available.",
-                """{
-                  "user_goal": "inspect record",
-                  "current_stage": "record located",
-                  "current_environment": "workspace",
-                  "available_evidence": "record id 7",
-                  "pending_objective": "read record",
-                  "constraints": "preserve state",
-                  "notes": "none"
-                }""",
-                """{
-                  "operations": [
-                    {"operation": "ADD", "content": "Verify record identity before changing a record."},
-                    {"operation": "EDIT", "insight_id": 1, "content": "Confirm the record identity and authorization before changes."}
-                  ],
-                  "checklist": ["record identity confirmed"]
-                }""",
+                """<situation>
+                  <user_goal>inspect record</user_goal>
+                  <current_stage>record located</current_stage>
+                  <current_environment>workspace</current_environment>
+                  <available_evidence>record id 7</available_evidence>
+                  <pending_objective>read record</pending_objective>
+                  <constraints>preserve state</constraints>
+                  <notes>none</notes>
+                </situation>""",
+                """<tool_summary>
+                  <operations>
+                    <operation type="ADD"><content>Verify record identity before changing a record.</content></operation>
+                    <operation type="EDIT" insight_id="1"><content>Confirm the record identity and authorization before changes.</content></operation>
+                  </operations>
+                  <checklist><item>record identity confirmed</item></checklist>
+                </tool_summary>""",
             ]
         )
         generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
@@ -69,9 +69,14 @@ class PromptGeneratorTests(unittest.TestCase):
         self.assertIn("Trajectory Result", client.requests[2][1])
         self.assertIn("supplied trajectory succeeded", client.requests[2][0])
         self.assertNotIn("Failure Reason", client.requests[2][1])
+        self.assertIn("Return XML only", client.requests[1][0])
+        self.assertIn("<tool_summary>", client.requests[2][0])
 
     def test_failure_is_sent_to_edge_summary_evolution(self) -> None:
-        client = QueueClient(['{"operations": [], "checklist": ["authorization confirmed"]}'])
+        client = QueueClient(["""<tool_summary>
+          <operations />
+          <checklist><item>authorization confirmed</item></checklist>
+        </tool_summary>"""])
         generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
         update = generator.update_tool_summary(
             ToolSummary(),
@@ -87,6 +92,33 @@ class PromptGeneratorTests(unittest.TestCase):
         self.assertIn("authorization was not confirmed", client.requests[0][1])
         self.assertIn("supplied trajectory failed", client.requests[0][0])
         self.assertIn("positive baseline", client.requests[0][0])
+
+    def test_xml_fences_and_escaped_text_are_parsed(self) -> None:
+        client = QueueClient(["""```xml
+<situation>
+  <user_goal>compare A &amp; B</user_goal>
+  <current_stage>review</current_stage>
+  <current_environment>workspace</current_environment>
+  <available_evidence>two records</available_evidence>
+  <pending_objective>select one</pending_objective>
+  <constraints>preserve state</constraints>
+  <notes>none</notes>
+</situation>
+```"""])
+        generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
+        observation = TurnObservation(
+            turn_index=0,
+            current_query=[],
+            previous_milestones=[],
+            state_before={},
+            state_after={},
+            tool_calls=[],
+            tool_results=[],
+        )
+
+        situation = generator.summarize_situation(observation)
+
+        self.assertEqual(situation.user_goal, "compare A & B")
 
 
 if __name__ == "__main__":
