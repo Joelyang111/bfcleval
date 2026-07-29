@@ -17,7 +17,7 @@ from .schemas import (
     EpisodeResult,
     EpisodeTurnResult,
     FailureTrajectory,
-    NO_NEW_MILESTONE,
+    MilestoneMatch,
     SuccessTrajectory,
     ToolSummary,
     TurnObservation,
@@ -58,6 +58,7 @@ class EpisodeRunner:
         current_node = "m0"
         milestone_texts = [self.graph.data.nodes[current_node].milestone_text]
         conversation_history: list[dict[str, Any]] = []
+        existing_situation = None
         turn_results: list[EpisodeTurnResult] = []
         first_failure: int | None = None
 
@@ -78,26 +79,51 @@ class EpisodeRunner:
                 available_functions=prepared.available_function_names,
                 conversation_history=list(conversation_history),
             )
-            situation = self.generator.summarize_situation(pre_observation)
+            expected_target = timeline.target_node
+            target_milestone = self.graph.data.nodes[
+                expected_target
+            ].milestone_text
+            situation = self.generator.summarize_situation(
+                pre_observation,
+                target_milestone,
+                existing=existing_situation,
+            )
+            existing_situation = situation
             edge, retrieval_similarity = self.graph.retrieve_edge(
                 current_node, situation
             )
             gt_outputs = session.execute_gt_turn(turn_index)
-            ground_truth_trajectory = session.ground_truth_turn_trajectory(
-                turn_index,
-                prepared.messages,
-                prepared.available_function_names,
-                gt_outputs,
+            transition_target = (
+                edge.target if edge is not None else expected_target
             )
-            expected_target = timeline.target_node
             selected_edge_id = edge.edge_id if edge is not None else None
+            edge_selection = MilestoneMatch(
+                result=(
+                    "SITUATION_EDGE_SELECTED"
+                    if edge is not None
+                    else "NO_SITUATION_EDGE_FALLBACK"
+                ),
+                matched_node=transition_target,
+                scores=(
+                    {edge.edge_id: retrieval_similarity}
+                    if edge is not None
+                    else {}
+                ),
+                best_score=retrieval_similarity,
+                margin=0.0,
+                update_eligible=True,
+                gt_candidates=[],
+                selection_basis="situation_edge_retrieval",
+            )
             memory_retrieval = {
                 "enabled": self.config.mode != "baseline",
                 "source_node": current_node,
                 "current_milestone": self.graph.data.nodes[
                     current_node
                 ].milestone_text,
+                "target_milestone": target_milestone,
                 "edge_id": selected_edge_id,
+                "target_node": transition_target,
                 "similarity": round(retrieval_similarity, 6),
                 "situation_summary": dataclass_to_dict(situation),
                 "tool_summary": (
@@ -121,13 +147,6 @@ class EpisodeRunner:
                 "edge_id": selected_edge_id,
                 "failure_trajectory_ids": [],
             }
-            checkpoint_nodes = {-1: "m0"}
-            checkpoint_nodes.update(
-                {
-                    item.turn_index: item.target_node
-                    for item in self.graph.data.timeline
-                }
-            )
             total_query_budget = (
                 min(
                     max(0, self.config.agent.max_steps_per_turn),
@@ -201,30 +220,11 @@ class EpisodeRunner:
                     attempt_observation
                 ).strip()
 
-                match = self.graph.rank_milestones_by_embedding(
-                    current_node,
-                    milestone_text,
-                )
-                embedding_match = match.matched_node
-                state_matches = bool(
-                    embedding_match
-                    and session.gt_node_state_matches(
-                        embedding_match,
-                        checkpoint_nodes,
-                    )
-                )
-                match.selection_basis = "embedding_then_bfcl_gt_state"
-                if state_matches:
-                    match.result = "EMBEDDING_NEAREST_STATE_MATCH"
-                    match.gt_candidates = [embedding_match]
-                else:
-                    match.result = "EMBEDDING_NEAREST_STATE_MISMATCH"
-                    match.matched_node = None
-                    match.update_eligible = False
-                    match.gt_candidates = []
-                matched_expected = (
-                    match.matched_node == expected_target
-                )
+                # Navigation is decided before execution by Situation Summary
+                # retrieval. BFCL validates this turn's actual state/response;
+                # the generated milestone is retained as trajectory evidence,
+                # not used to choose or validate the next graph node.
+                match = deepcopy(edge_selection)
                 turn_success = bool(validation.get("valid"))
 
                 if turn_success:
@@ -244,11 +244,7 @@ class EpisodeRunner:
                     )
                     if (
                         self.config.mode == "full"
-                        and matched_expected
-                        and (
-                            timeline.transition_type == "self_loop"
-                            or match.update_eligible
-                        )
+                        and match.update_eligible
                     ):
                         success = SuccessTrajectory(
                             trajectory_id=(
@@ -257,7 +253,7 @@ class EpisodeRunner:
                             episode_index=episode_index,
                             turn_index=turn_index,
                             source_node=current_node,
-                            target_node=expected_target,
+                            target_node=transition_target,
                             observation=cumulative_observation,
                             milestone_text=milestone_text,
                             match_score=match.best_score,
@@ -268,7 +264,7 @@ class EpisodeRunner:
                         prior_edge, prior_similarity = (
                             self.graph.find_situation_edge(
                                 current_node,
-                                expected_target,
+                                transition_target,
                                 situation,
                             )
                         )
@@ -326,7 +322,7 @@ class EpisodeRunner:
                     episode_index=episode_index,
                     turn_index=turn_index,
                     source_node=current_node,
-                    target_node=expected_target,
+                    target_node=transition_target,
                     current_query=prepared.messages,
                     tool_calls=agent_output.call_steps,
                     tool_results=agent_output.result_steps,
@@ -345,7 +341,7 @@ class EpisodeRunner:
                     prior_edge, prior_similarity = (
                         self.graph.find_situation_edge(
                             current_node,
-                            expected_target,
+                            transition_target,
                             situation,
                         )
                     )
@@ -357,10 +353,9 @@ class EpisodeRunner:
                         else dataclass_to_dict(ToolSummary())
                     )
                     updated = self.edge_manager.record_failure(
-                        failure,
-                        situation,
-                        ground_truth_trajectory,
+                        failure, situation
                     )
+                    edge = updated.edge
                     selected_edge_id = updated.edge.edge_id
                     latest_version = (
                         updated.edge.versions[-1]
@@ -444,10 +439,10 @@ class EpisodeRunner:
                 first_failure = turn_index
                 break
             else:
-                # BFCL is authoritative for task success and graph position.
-                # A milestone mismatch only blocks edge learning.
-                current_node = expected_target
-                if milestone_text != NO_NEW_MILESTONE:
+                # BFCL validates the current turn. Once it passes, navigation
+                # follows the edge chosen from the pre-execution situation.
+                current_node = transition_target
+                if transition_target != timeline.source_node:
                     milestone_texts.append(
                         self.graph.data.nodes[current_node].milestone_text
                     )

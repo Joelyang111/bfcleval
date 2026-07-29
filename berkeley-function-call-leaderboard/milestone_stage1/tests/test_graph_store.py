@@ -84,6 +84,27 @@ class GraphStoreTests(unittest.TestCase):
         )
         self.assertEqual(no_new.matched_node, "m0")
 
+    def test_legacy_situation_summary_is_normalized(self) -> None:
+        situation = SituationSummary.from_dict(
+            {
+                "user_goal": "inspect record",
+                "current_stage": "Record Located",
+                "current_environment": "workspace",
+                "available_evidence": "record id 7",
+                "pending_objective": "read record",
+                "constraints": "preserve state",
+                "notes": "Available functions: lookup, search",
+            }
+        )
+
+        self.assertEqual(situation.current_stage, "record_located")
+        self.assertEqual(
+            situation.current_environment,
+            ["Available evidence: record id 7", "workspace"],
+        )
+        self.assertEqual(situation.constraints, ["preserve state"])
+        self.assertEqual(situation.available_tools, ["lookup", "search"])
+
     def test_same_situation_updates_and_different_situation_creates_edge(self) -> None:
         manager = EdgeMemoryManager(
             self.graph, RuleBasedMemoryGenerator()
@@ -130,7 +151,52 @@ class GraphStoreTests(unittest.TestCase):
         )
         self.assertEqual(len(self.graph.data.edges), 2)
 
-    def test_summary_update_preserves_insights_and_applies_add_edit(self) -> None:
+    def test_retrieval_selects_the_most_similar_of_all_outgoing_edges(
+        self,
+    ) -> None:
+        manager = EdgeMemoryManager(
+            self.graph, RuleBasedMemoryGenerator()
+        )
+        base_success = SuccessTrajectory(
+            trajectory_id="alpha-edge",
+            episode_index=0,
+            turn_index=0,
+            source_node="m0",
+            target_node="m1",
+            observation=observation(),
+            milestone_text="m1-text",
+            match_score=1.0,
+            match_margin=1.0,
+            bfcl_validation={"valid": True},
+        )
+        alpha = manager.record_success(
+            base_success, SituationSummary(user_goal="alpha")
+        ).edge
+        beta = manager.record_success(
+            SuccessTrajectory(
+                **{
+                    **base_success.__dict__,
+                    "trajectory_id": "beta-edge",
+                    "target_node": "m2",
+                    "milestone_text": "m2-text",
+                }
+            ),
+            SituationSummary(user_goal="beta"),
+        ).edge
+
+        selected_alpha, _ = self.graph.retrieve_edge(
+            "m0", SituationSummary(user_goal="alpha")
+        )
+        selected_beta, _ = self.graph.retrieve_edge(
+            "m0", SituationSummary(user_goal="beta")
+        )
+
+        self.assertEqual(selected_alpha.edge_id, alpha.edge_id)
+        self.assertEqual(selected_beta.edge_id, beta.edge_id)
+
+    def test_summary_update_preserves_insights_and_applies_add_edit(
+        self,
+    ) -> None:
         existing = ToolSummary(
             key_insights=[
                 {"id": 1, "content": "Verify identity before changes."},
@@ -145,25 +211,38 @@ class GraphStoreTests(unittest.TestCase):
                     {
                         "operation": "EDIT",
                         "insight_id": 1,
-                        "content": "Verify identity and account scope before changes.",
+                        "content": (
+                            "Verify identity and account scope before changes."
+                        ),
                     },
                     {
                         "operation": "ADD",
-                        "content": "Avoid committing a transition on unsupported assumptions.",
+                        "content": (
+                            "Avoid committing a transition on unsupported "
+                            "assumptions."
+                        ),
                     },
                 ],
-                "checklist": ["identity verified", "authorization confirmed"],
+                "checklist": [
+                    "identity verified",
+                    "authorization confirmed",
+                ],
             },
         )
+
         self.assertEqual(len(updated.key_insights), 3)
         self.assertEqual(
             updated.key_insights[0]["content"],
             "Verify identity and account scope before changes.",
         )
-        self.assertEqual(updated.key_insights[1]["content"], "Confirm authorization.")
+        self.assertEqual(
+            updated.key_insights[1]["content"],
+            "Confirm authorization.",
+        )
         self.assertEqual(updated.key_insights[2]["id"], 3)
         self.assertEqual(
-            updated.checklist, ["identity verified", "authorization confirmed"]
+            updated.checklist,
+            ["identity verified", "authorization confirmed"],
         )
 
 

@@ -39,6 +39,7 @@ class GroundTruthGraphBuilder:
         current_node = "m0"
         milestone_texts = [self.graph.data.nodes[current_node].milestone_text]
         conversation_history: list[dict[str, Any]] = []
+        existing_situation = None
         next_node_index = 1
 
         for turn_index in range(self.case.turn_count):
@@ -97,8 +98,11 @@ class GroundTruthGraphBuilder:
                 transition_type = "advance"
 
             situation = self.generator.summarize_situation(
-                situation_observation
+                situation_observation,
+                self.graph.data.nodes[target_node].milestone_text,
+                existing=existing_situation,
             )
+            existing_situation = situation
             success = SuccessTrajectory(
                 trajectory_id=f"gt_turn_{turn_index}",
                 episode_index=-1,

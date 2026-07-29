@@ -134,14 +134,22 @@ def parse_json_object(text: str) -> dict[str, Any]:
 
 def _parse_xml_root(text: str, expected_tag: str) -> ET.Element:
     """Parse one XML document, tolerating an optional Markdown XML fence."""
+
     cleaned = text.strip()
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:xml)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"^```(?:xml)?\s*",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
         cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
         root = ET.fromstring(cleaned.strip())
     except ET.ParseError as exc:
-        raise ValueError(f"Invalid {expected_tag} XML output: {exc}") from exc
+        raise ValueError(
+            f"Invalid {expected_tag} XML output: {exc}"
+        ) from exc
     if root.tag != expected_tag:
         raise ValueError(
             f"Expected root <{expected_tag}>, received <{root.tag}>."
@@ -156,53 +164,53 @@ def _child_text(root: ET.Element, tag: str) -> str:
     return "".join(matches[0].itertext()).strip()
 
 
-def parse_situation_summary_xml(text: str) -> dict[str, str]:
-    root = _parse_xml_root(text, "situation")
-    fields = (
-        "user_goal",
-        "current_stage",
-        "current_environment",
-        "available_evidence",
-        "pending_objective",
-        "constraints",
-        "notes",
-    )
-    actual_tags = [child.tag for child in root]
-    if actual_tags != list(fields):
-        raise ValueError("Situation XML must contain exactly the required fields in order.")
-    return {field: _child_text(root, field) for field in fields}
-
-
 def parse_tool_summary_update_xml(text: str) -> dict[str, Any]:
     root = _parse_xml_root(text, "tool_summary")
     if [child.tag for child in root] != ["operations", "checklist"]:
-        raise ValueError("Tool Summary XML must contain <operations> then <checklist>.")
+        raise ValueError(
+            "Tool Summary XML must contain <operations> then <checklist>."
+        )
 
     operations_element = root.find("operations")
     checklist_element = root.find("checklist")
-    assert operations_element is not None and checklist_element is not None
+    assert operations_element is not None
+    assert checklist_element is not None
+
     operations: list[dict[str, Any]] = []
     for element in operations_element:
         if element.tag != "operation":
-            raise ValueError("Only <operation> elements are allowed in <operations>.")
+            raise ValueError(
+                "Only <operation> elements are allowed in <operations>."
+            )
         operation = element.get("type", "").upper()
         if operation not in {"ADD", "EDIT"}:
-            raise ValueError(f"Invalid Tool Summary operation: {operation}")
+            raise ValueError(
+                f"Invalid Tool Summary operation: {operation}"
+            )
         content = _child_text(element, "content")
         if not content:
-            raise ValueError("Tool Summary operation is missing content.")
-        item: dict[str, Any] = {"operation": operation, "content": content}
+            raise ValueError(
+                "Tool Summary operation is missing content."
+            )
+        item: dict[str, Any] = {
+            "operation": operation,
+            "content": content,
+        }
         if operation == "EDIT":
             try:
                 item["insight_id"] = int(element.attrib["insight_id"])
             except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError("EDIT operation is missing an integer insight_id.") from exc
+                raise ValueError(
+                    "EDIT operation is missing an integer insight_id."
+                ) from exc
         operations.append(item)
 
     checklist: list[str] = []
     for element in checklist_element:
         if element.tag != "item":
-            raise ValueError("Only <item> elements are allowed in <checklist>.")
+            raise ValueError(
+                "Only <item> elements are allowed in <checklist>."
+            )
         content = "".join(element.itertext()).strip()
         if content:
             checklist.append(content)

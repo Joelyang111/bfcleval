@@ -218,8 +218,12 @@ class GraphStore:
             situation_summary=situation,
             situation_embedding=self.embedder.embed(situation.retrieval_text()),
             tool_summary=tool_summary,
-            success_trajectory_ids=[trajectory_id] if trajectory_success else [],
-            failure_trajectory_ids=[] if trajectory_success else [trajectory_id],
+            success_trajectory_ids=(
+                [trajectory_id] if trajectory_success else []
+            ),
+            failure_trajectory_ids=(
+                [] if trajectory_success else [trajectory_id]
+            ),
             support_count=1,
             versions=[version],
         )
@@ -273,7 +277,9 @@ def _success_from_dict(raw: dict[str, Any]) -> SuccessTrajectory:
 
 
 def _failure_from_dict(raw: dict[str, Any]) -> FailureTrajectory:
-    return FailureTrajectory(**raw)
+    values = dict(raw)
+    values.setdefault("target_node", values.get("source_node", ""))
+    return FailureTrajectory(**values)
 
 
 def _tool_summary_from_dict(raw: dict[str, Any]) -> ToolSummary:
@@ -303,9 +309,9 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
     nodes = {}
     for node_id, item in raw.get("nodes", {}).items():
         values = dict(item)
-        # Legacy node-local failures are intentionally discarded: failure memory
-        # now belongs to a source->target edge, not to a milestone node.
-        values.pop("failures", None)
+        values["failures"] = [
+            _failure_from_dict(failure) for failure in values.get("failures", [])
+        ]
         nodes[node_id] = MilestoneNode(**values)
     edges = {
         edge_id: _edge_from_dict(item)
@@ -322,6 +328,10 @@ def _graph_from_dict(raw: dict[str, Any]) -> MilestoneGraphData:
         trajectory_id: _failure_from_dict(item)
         for trajectory_id, item in raw.get("failed_trajectories", {}).items()
     }
+    for node in nodes.values():
+        for failure in node.failures:
+            failures.setdefault(failure.trajectory_id, failure)
+        node.failures.clear()
     return MilestoneGraphData(
         case_id=raw["case_id"],
         embedding_provider=raw["embedding_provider"],

@@ -120,7 +120,7 @@ class LogToHtmlTests(unittest.TestCase):
         labels = [label for label, _ in overall_metrics([self.case])]
         self.assertEqual(len(labels), 16)
         self.assertEqual(labels[0], "总题目数")
-        self.assertIn("Milestone 匹配准确率", labels)
+        self.assertIn("Situation 出边路由准确率", labels)
         self.assertIn("失败后恢复成功率", labels)
         self.assertEqual(labels[-1], "步数上限终止率")
 
@@ -134,7 +134,7 @@ class LogToHtmlTests(unittest.TestCase):
         self.assertIn("Episode 1：Turn 0/1", output)
         self.assertIn("总体方案效果", output)
         self.assertIn("标准答案", output)
-        self.assertIn("Embedding 前的真实 Milestone", output)
+        self.assertIn("执行后 Milestone（仅轨迹证据）", output)
         self.assertIn("记忆检索所得", output)
         self.assertIn("记忆更新状态", output)
         self.assertIn("do_work()", output)

@@ -501,7 +501,7 @@ def overall_metrics(cases: list[CaseData]) -> list[tuple[str, str]]:
             ),
         ),
         (
-            "Milestone 匹配准确率",
+            "Situation 出边路由准确率",
             _fmt_pct(
                 _percentage(
                     sum(
@@ -876,13 +876,12 @@ def _render_turn(
           <p>{_e(_node_text(graph, expected))}</p>
         </section>
         <section>
-          <h5>Embedding 前的真实 Milestone</h5>
+          <h5>执行后 Milestone（仅轨迹证据）</h5>
           <p>{_e(turn.get('milestone_text') or '未记录')}</p>
-          <p class="muted">匹配节点：{_e(matched or '未匹配')}</p>
+          <p class="muted">所选边目标：{_e(matched or '未匹配')}</p>
           <p>{_e(_node_text(graph, matched))}</p>
-          <p class="muted">Best Score：
-          {_e(turn.get('match', {}).get('best_score', '—'))} · Margin：
-          {_e(turn.get('match', {}).get('margin', '—'))}</p>
+          <p class="muted">Situation Score：
+          {_e(turn.get('match', {}).get('best_score', '—'))}</p>
         </section>
         <section class="wide">
           <h5>记忆检索所得</h5>
