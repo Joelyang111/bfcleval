@@ -21,8 +21,8 @@ from .schemas import NO_NEW_MILESTONE, SituationSummary, ToolSummary, TurnObserv
 from .utils import (
     canonical_json,
     parse_json_object,
-    parse_tool_summary_merge_xml,
-    parse_trajectory_summary_xml,
+    parse_tool_summary_merge_json,
+    parse_trajectory_summary_json,
 )
 
 
@@ -66,6 +66,85 @@ class MemoryGenerator(ABC):
 class PromptMemoryGenerator(MemoryGenerator):
     def __init__(self, client: OpenAICompatibleChatClient):
         self.client = client
+
+    def _complete_and_parse_trajectory(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> dict[str, Any]:
+        attempts = max(1, int(getattr(self.client, "max_retries", 3)))
+        correction = ""
+        last_error: ValueError | None = None
+        for attempt in range(attempts):
+            raw = self.client.complete(
+                system_prompt,
+                user_prompt + correction,
+            )
+            try:
+                return parse_trajectory_summary_json(raw)
+            except ValueError as exc:
+                last_error = exc
+                if attempt + 1 >= attempts:
+                    break
+                correction = (
+                    "\n\nYour previous response failed JSON validation with "
+                    f"this error: {exc}\n"
+                    "Return a corrected trajectory summary JSON object only. "
+                    "It must contain exactly these keys: analysis, insights, "
+                    "rules, and checklist. Do not include Markdown or "
+                    "explanatory text outside the JSON object.\n"
+                    "Previous invalid response:\n"
+                    f"{raw}"
+                )
+        raise ValueError(
+            "Trajectory writer returned invalid JSON after "
+            f"{attempts} attempts: {last_error}"
+        ) from last_error
+
+    def _complete_and_parse_tool_summary(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        target_edge_id: str,
+    ) -> dict[str, Any]:
+        attempts = max(1, int(getattr(self.client, "max_retries", 3)))
+        correction = ""
+        last_error: ValueError | None = None
+        for attempt in range(attempts):
+            raw = self.client.complete(
+                system_prompt,
+                user_prompt + correction,
+            )
+            try:
+                parsed = parse_tool_summary_merge_json(raw)
+                if parsed["target_edge_id"] != target_edge_id:
+                    raise ValueError(
+                        "Tool Summary merger returned the wrong "
+                        "target_edge_id: "
+                        f"{parsed['target_edge_id']} != {target_edge_id}"
+                    )
+                return parsed
+            except ValueError as exc:
+                last_error = exc
+                if attempt + 1 >= attempts:
+                    break
+                correction = (
+                    "\n\nYour previous response failed JSON validation with "
+                    f"this error: {exc}\n"
+                    "Return a corrected Tool Summary update JSON object only. "
+                    "Do not repeat the invalid structure. Every item in "
+                    "insight_operations must follow the exact schema. Use an "
+                    "empty operation array "
+                    "when no operation is needed. Return checklist changes "
+                    "only as ADD or REMOVE items; do not return a complete "
+                    "checklist.\n"
+                    "Previous invalid response:\n"
+                    f"{raw}"
+                )
+        raise ValueError(
+            "Tool Summary merger returned invalid JSON after "
+            f"{attempts} attempts: {last_error}"
+        ) from last_error
 
     def extract_milestone(self, observation: TurnObservation) -> str:
         response = self.client.complete(
@@ -180,11 +259,10 @@ class PromptMemoryGenerator(MemoryGenerator):
                 reference_successful_trajectory or {}
             ),
         }
-        raw = self.client.complete(
+        return self._complete_and_parse_trajectory(
             trajectory_writer_system_prompt(trajectory_success),
             trajectory_writer_user_prompt(payload),
         )
-        return parse_trajectory_summary_xml(raw)
 
     def merge_tool_summary(
         self,
@@ -192,7 +270,7 @@ class PromptMemoryGenerator(MemoryGenerator):
         all_tool_summaries: list[dict[str, Any]],
         target_edge_id: str,
     ) -> dict[str, Any]:
-        raw = self.client.complete(
+        return self._complete_and_parse_tool_summary(
             tool_summary_merger_system_prompt(all_tool_summaries),
             tool_summary_merger_user_prompt(
                 {
@@ -200,14 +278,8 @@ class PromptMemoryGenerator(MemoryGenerator):
                     "trajectory_summary": trajectory_summary,
                 }
             ),
+            target_edge_id,
         )
-        parsed = parse_tool_summary_merge_xml(raw)
-        if parsed["target_edge_id"] != target_edge_id:
-            raise ValueError(
-                "Tool Summary merger returned the wrong target_edge_id: "
-                f"{parsed['target_edge_id']} != {target_edge_id}"
-            )
-        return parsed
 
 
 class RuleBasedMemoryGenerator(MemoryGenerator):
@@ -307,9 +379,7 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
                 "action": "Avoid advancing; instead inspect outcomes and establish missing prerequisites.",
                 "reason": "Unsupported assumptions can leave the target transition incomplete.",
             }
-            checklist = [
-                "transition prerequisites verified",
-            ]
+            checklist = ["transition prerequisites verified"]
         return {
             "analysis": analysis,
             "insights": [insight],
@@ -333,9 +403,12 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
             str(item["content"]) for item in existing_summary.key_insights
         }
         insight_operations = [
-            {"operation": "ADD", "content": content}
-            for content in trajectory_summary.get("insights", [])
-            if str(content) not in existing_insights
+            {
+                "operation": "ADD",
+                "content": str(item),
+            }
+            for item in trajectory_summary.get("insights", [])
+            if str(item) not in existing_insights
         ]
         existing_rules = {
             (
@@ -360,21 +433,20 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
             )
             not in existing_rules
         ]
+        existing_checklist = set(existing_summary.checklist)
+        checklist_operations = [
+            {
+                "operation": "ADD",
+                "content": str(item),
+            }
+            for item in trajectory_summary.get("checklist", [])
+            if str(item) not in existing_checklist
+        ]
         return {
             "target_edge_id": target_edge_id,
             "insight_operations": insight_operations,
             "rule_operations": rule_operations,
-            "checklist": list(
-                dict.fromkeys(
-                    [
-                        *existing_summary.checklist,
-                        *[
-                            str(item)
-                            for item in trajectory_summary.get("checklist", [])
-                        ],
-                    ]
-                )
-            ),
+            "checklist_operations": checklist_operations,
         }
 
 

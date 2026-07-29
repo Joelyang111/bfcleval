@@ -127,7 +127,12 @@ class ToolSummary:
             while insight_id <= 0 or insight_id in used_ids:
                 insight_id = next_id
                 next_id += 1
-            insights.append({"id": insight_id, "content": content})
+            insights.append(
+                {
+                    "id": insight_id,
+                    "content": content,
+                }
+            )
             used_ids.add(insight_id)
             next_id = max(next_id, insight_id + 1)
         rules: list[dict[str, Any]] = []
@@ -158,13 +163,21 @@ class ToolSummary:
             )
             used_rule_ids.add(rule_id)
             next_rule_id = max(next_rule_id, rule_id + 1)
+        checklist: list[str] = []
+        for item in raw.get("checklist", []):
+            if isinstance(item, str):
+                content = item.strip()
+            elif isinstance(item, dict) and item.get("content"):
+                content = str(item["content"]).strip()
+            else:
+                continue
+            if content and content not in checklist:
+                checklist.append(content)
         return cls(
             key_insights=insights,
             rules=rules,
-            checklist=[str(item) for item in raw.get("checklist", [])],
+            checklist=checklist,
         )
-
-
 @dataclass
 class TurnObservation:
     turn_index: int

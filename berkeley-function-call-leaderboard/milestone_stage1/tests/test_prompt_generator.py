@@ -4,6 +4,7 @@ import json
 import unittest
 
 from milestone_stage1.memory_generator import PromptMemoryGenerator
+from milestone_stage1.prompts import memory_injection_text
 from milestone_stage1.schemas import (
     NO_NEW_MILESTONE,
     ToolSummary,
@@ -22,6 +23,174 @@ class QueueClient:
 
 
 class PromptGeneratorTests(unittest.TestCase):
+    def test_memory_injects_all_items_without_a_limit(self) -> None:
+        memory = memory_injection_text(
+            "workspace prepared",
+            {
+                "key_insights": [
+                    {"id": index, "content": f"insight-{index}"}
+                    for index in range(1, 6)
+                ],
+                "rules": [
+                    {
+                        "id": index,
+                        "condition": f"rule-{index}-condition",
+                        "action": f"rule-{index}-action",
+                        "reason": f"rule-{index}-reason",
+                    }
+                    for index in range(1, 6)
+                ],
+                "checklist": [f"check-{index}" for index in range(1, 6)],
+            },
+        )
+
+        self.assertIn("insight-5", memory)
+        self.assertIn("rule-5-condition", memory)
+        self.assertIn("check-5", memory)
+        self.assertIn(
+            "not claims that they have already been completed",
+            memory,
+        )
+
+    def test_trajectory_writer_retries_invalid_json_structure(self) -> None:
+        client = QueueClient(
+            [
+                """{
+                  "analysis": "Inspect the exact record.",
+                  "insights": ["Confirm identity."],
+                  "checklist": ["identity confirmed"]
+                }""",
+                """{
+                  "analysis": "Inspect the exact record.",
+                  "insights": ["Confirm identity."],
+                  "rules": [],
+                  "checklist": ["identity confirmed"]
+                }""",
+            ]
+        )
+        generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
+
+        summary = generator.write_trajectory_summary(
+            {"tool_calls": [["lookup(record_id=7)"]]},
+            True,
+            source_milestone="initial",
+            target_milestone="record inspected",
+        )
+
+        self.assertEqual(len(client.requests), 2)
+        self.assertEqual(
+            summary["insights"],
+            ["Confirm identity."],
+        )
+        self.assertIn(
+            "exactly these keys",
+            client.requests[1][1],
+        )
+
+    def test_tool_summary_merge_retries_invalid_insight_json(self) -> None:
+        client = QueueClient(
+            [
+                """{
+                  "target_edge_id": "e_retry",
+                  "insight_operations": [{
+                    "operation": "ADD",
+                    "content": "Keep the exact object identity.",
+                    "reason": "This extra field is invalid here."
+                  }],
+                  "rule_operations": [],
+                  "checklist_operations": [{
+                    "operation": "ADD",
+                    "content": "identity confirmed"
+                  }]
+                }""",
+                """{
+                  "target_edge_id": "e_retry",
+                  "insight_operations": [{
+                    "operation": "ADD",
+                    "content": "Keep the exact object identity."
+                  }],
+                  "rule_operations": [],
+                  "checklist_operations": [{
+                    "operation": "ADD",
+                    "content": "identity confirmed"
+                  }]
+                }""",
+            ]
+        )
+        generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
+
+        update = generator.merge_tool_summary(
+            {
+                "insights": ["Keep the exact object identity."]
+            },
+            [
+                {
+                    "edge_id": "e_retry",
+                    "target": True,
+                    "tool_summary": ToolSummary().__dict__,
+                }
+            ],
+            "e_retry",
+        )
+
+        self.assertEqual(len(client.requests), 2)
+        self.assertEqual(
+            update["insight_operations"][0]["content"],
+            "Keep the exact object identity.",
+        )
+        self.assertIn(
+            "must contain exactly",
+            client.requests[1][1],
+        )
+        self.assertIn(
+            "Previous invalid response",
+            client.requests[1][1],
+        )
+
+    def test_tool_summary_merge_accepts_explicit_no_operation(self) -> None:
+        client = QueueClient(
+            [
+                """{
+                  "target_edge_id": "e_noop",
+                  "insight_operations": [
+                    {"operation": "NO OPERATION"}
+                  ],
+                  "rule_operations": [
+                    {"operation": "NO_OPERATION"}
+                  ],
+                  "checklist_operations": [{
+                    "operation": "ADD",
+                    "content": "identity confirmed"
+                  }]
+                }""",
+            ]
+        )
+        generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
+
+        update = generator.merge_tool_summary(
+            {"insights": []},
+            [
+                {
+                    "edge_id": "e_noop",
+                    "target": True,
+                    "tool_summary": ToolSummary().__dict__,
+                }
+            ],
+            "e_noop",
+        )
+
+        self.assertEqual(update["insight_operations"], [])
+        self.assertEqual(update["rule_operations"], [])
+        self.assertEqual(
+            update["checklist_operations"],
+            [
+                {
+                    "operation": "ADD",
+                    "content": "identity confirmed",
+                }
+            ],
+        )
+
     def test_prompts_parse_all_memory_outputs(self) -> None:
         client = QueueClient(
             [
@@ -46,39 +215,34 @@ class PromptGeneratorTests(unittest.TestCase):
                     "lookup: retrieve a record"
                   ]
                 }""",
-                """<trajectory_summary>
-                  <analysis>The exact record was successfully inspected.</analysis>
-                  <insights>
-                    <insight>Verify exact object identity.</insight>
-                  </insights>
-                  <rules>
-                    <rule>
-                      <condition>When inspecting a record by identifier.</condition>
-                      <action>Use the exact identifier and inspect the result.</action>
-                      <reason>This prevents reading the wrong record.</reason>
-                    </rule>
-                  </rules>
-                  <checklist>
-                    <item>record identity confirmed</item>
-                  </checklist>
-                </trajectory_summary>""",
-                """<tool_summary_update target_edge_id="e_m0_m1_0">
-                  <insight_operations>
-                    <operation type="REFINE" insight_id="1">
-                      <content>Verify the exact record identity.</content>
-                    </operation>
-                  </insight_operations>
-                  <rule_operations>
-                    <operation type="ADD">
-                      <condition>When inspecting a record by identifier.</condition>
-                      <action>Use the exact identifier and inspect the result.</action>
-                      <reason>This prevents reading the wrong record.</reason>
-                    </operation>
-                  </rule_operations>
-                  <checklist>
-                    <item>record identity confirmed</item>
-                  </checklist>
-                </tool_summary_update>""",
+                """{
+                  "analysis": "The exact record was successfully inspected.",
+                  "insights": ["Verify exact object identity."],
+                  "rules": [{
+                    "condition": "When inspecting a record by identifier.",
+                    "action": "Use the exact identifier and inspect the result.",
+                    "reason": "This prevents reading the wrong record."
+                  }],
+                  "checklist": ["record identity confirmed"]
+                }""",
+                """{
+                  "target_edge_id": "e_m0_m1_0",
+                  "insight_operations": [{
+                    "operation": "REFINE",
+                    "insight_id": 1,
+                    "content": "Verify the exact record identity."
+                  }],
+                  "rule_operations": [{
+                    "operation": "ADD",
+                    "condition": "When inspecting a record by identifier.",
+                    "action": "Use the exact identifier and inspect the result.",
+                    "reason": "This prevents reading the wrong record."
+                  }],
+                  "checklist_operations": [{
+                    "operation": "ADD",
+                    "content": "record identity confirmed"
+                  }]
+                }""",
             ]
         )
         generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
@@ -107,6 +271,13 @@ class PromptGeneratorTests(unittest.TestCase):
                 ]
             }
         )
+        summary_context = [
+            {
+                "edge_id": "e_m0_m1_0",
+                "target": True,
+                "tool_summary": existing.__dict__,
+            }
+        ]
         trajectory_summary = generator.write_trajectory_summary(
             {"tool_calls": observation.tool_calls},
             True,
@@ -115,13 +286,7 @@ class PromptGeneratorTests(unittest.TestCase):
         )
         update = generator.merge_tool_summary(
             trajectory_summary=trajectory_summary,
-            all_tool_summaries=[
-                {
-                    "edge_id": "e_m0_m1_0",
-                    "target": True,
-                    "tool_summary": existing.__dict__,
-                }
-            ],
+            all_tool_summaries=summary_context,
             target_edge_id="e_m0_m1_0",
         )
 
@@ -151,7 +316,15 @@ class PromptGeneratorTests(unittest.TestCase):
             update["rule_operations"][0]["action"],
             "Use the exact identifier and inspect the result.",
         )
-        self.assertEqual(update["checklist"], ["record identity confirmed"])
+        self.assertEqual(
+            update["checklist_operations"],
+            [
+                {
+                    "operation": "ADD",
+                    "content": "record identity confirmed",
+                }
+            ],
+        )
         self.assertIn("lookup(record_id=7)", client.requests[0][1])
         self.assertNotIn("Available Functions", client.requests[0][1])
         self.assertNotIn('"lookup"', client.requests[0][1])
@@ -160,12 +333,12 @@ class PromptGeneratorTests(unittest.TestCase):
             client.requests[1][1],
         )
         self.assertIn("【Available Functions】", client.requests[1][1])
-        self.assertIn("Return XML only", client.requests[2][0])
-        self.assertIn("<trajectory_summary>", client.requests[2][0])
+        self.assertIn("Return JSON only", client.requests[2][0])
+        self.assertIn('"analysis"', client.requests[2][0])
         self.assertNotIn("Existing Tool Summary", client.requests[2][0])
         self.assertIn("All Tool Summaries", client.requests[3][0])
         self.assertIn("e_m0_m1_0", client.requests[3][0])
-        self.assertIn("<tool_summary_update", client.requests[3][0])
+        self.assertIn('"target_edge_id"', client.requests[3][0])
 
     def test_no_new_milestone_marker_is_preserved(
         self,
@@ -191,35 +364,32 @@ class PromptGeneratorTests(unittest.TestCase):
     def test_failure_is_sent_to_tool_summary_evolution(self) -> None:
         client = QueueClient(
             [
-                """```xml
-                <trajectory_summary>
-                  <analysis>Authorization was not confirmed.</analysis>
-                  <insights />
-                  <rules>
-                    <rule>
-                      <condition>When authorization is unconfirmed.</condition>
-                      <action>Avoid mutation; instead confirm authorization.</action>
-                      <reason>Unauthorized mutation fails validation.</reason>
-                    </rule>
-                  </rules>
-                  <checklist>
-                    <item>authorization &amp; scope confirmed</item>
-                  </checklist>
-                </trajectory_summary>
+                """```json
+                {
+                  "analysis": "Authorization was not confirmed.",
+                  "insights": [],
+                  "rules": [{
+                    "condition": "When authorization is unconfirmed.",
+                    "action": "Avoid mutation; instead confirm authorization.",
+                    "reason": "Unauthorized mutation fails validation."
+                  }],
+                  "checklist": ["authorization & scope confirmed"]
+                }
                 ```""",
-                """<tool_summary_update target_edge_id="e_account">
-                  <insight_operations />
-                  <rule_operations>
-                    <operation type="ADD">
-                      <condition>When authorization is unconfirmed.</condition>
-                      <action>Avoid mutation; instead confirm authorization.</action>
-                      <reason>Unauthorized mutation fails validation.</reason>
-                    </operation>
-                  </rule_operations>
-                  <checklist>
-                    <item>authorization &amp; scope confirmed</item>
-                  </checklist>
-                </tool_summary_update>""",
+                """{
+                  "target_edge_id": "e_account",
+                  "insight_operations": [],
+                  "rule_operations": [{
+                    "operation": "ADD",
+                    "condition": "When authorization is unconfirmed.",
+                    "action": "Avoid mutation; instead confirm authorization.",
+                    "reason": "Unauthorized mutation fails validation."
+                  }],
+                  "checklist_operations": [{
+                    "operation": "ADD",
+                    "content": "authorization & scope confirmed"
+                  }]
+                }""",
             ]
         )
         generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
@@ -252,8 +422,13 @@ class PromptGeneratorTests(unittest.TestCase):
 
         self.assertEqual(update["insight_operations"], [])
         self.assertEqual(
-            update["checklist"],
-            ["authorization & scope confirmed"],
+            update["checklist_operations"],
+            [
+                {
+                    "operation": "ADD",
+                    "content": "authorization & scope confirmed",
+                }
+            ],
         )
         self.assertIn("failure", client.requests[0][1])
         self.assertIn("authorization was not confirmed", client.requests[0][1])

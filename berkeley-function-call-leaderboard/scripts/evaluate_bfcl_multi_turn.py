@@ -460,21 +460,44 @@ def select_entries(sample_size: int, case_ids: dict[str, set[str]]) -> dict[str,
     return selected
 
 
-def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 600) -> dict[str, Any]:
+def http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    timeout: int = 600,
+    max_retries: int = 3,
+) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", **(headers or {})},
-        method="POST",
-    )
     context = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body}") from exc
+    last_error: Exception | None = None
+    for attempt in range(max(1, max_retries)):
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=timeout, context=context
+            ) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            last_error = RuntimeError(
+                f"HTTP {exc.code} from {url}: {body}"
+            )
+            retryable = exc.code == 429 or 500 <= exc.code < 600
+            if not retryable or attempt + 1 >= max_retries:
+                raise last_error from exc
+        except urllib.error.URLError as exc:
+            last_error = exc
+            if attempt + 1 >= max_retries:
+                raise
+        time.sleep(2**attempt)
+    raise RuntimeError(
+        f"Request failed after {max_retries} attempts: {last_error}"
+    ) from last_error
 
 
 def openai_schema_type(type_name: str) -> str:

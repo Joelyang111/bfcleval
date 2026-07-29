@@ -342,29 +342,33 @@ situation_merge = 0.90
 - `ADD`：增加新的可复用 insight 或 rule，并分配各自稳定的 ID；
 - `REFINE`：保留正确核心，对已有 insight 或 rule 补充条件、操作约束或原因；
 - `EDIT`：修正错误、冲突、不安全或具有误导性的已有 insight 或 rule；
-- 空 operations：已有知识不需要改变，但仍返回完整 checklist。
+- 空 operations：已有知识不需要改变；LLM 不返回重写后的 Tool Summary。
 
 更新拆成两次模型调用。Writer 先输出：
 
-```xml
-<trajectory_summary>
-  <analysis>...</analysis>
-  <insights><insight>...</insight></insights>
-  <rules>
-    <rule>
-      <condition>...</condition>
-      <action>...</action>
-      <reason>...</reason>
-    </rule>
-  </rules>
-  <checklist>
-    <item>...</item>
-  </checklist>
-</trajectory_summary>
+```json
+{
+  "analysis": "...",
+  "insights": ["..."],
+  "rules": [
+    {
+      "condition": "...",
+      "action": "...",
+      "reason": "..."
+    }
+  ],
+  "checklist": ["..."]
+}
 ```
 
 Merger 的 system context 包含全图 Tool Summary，并只允许修改标记的目标边；
-其 XML 输出分别包含 insight operations、rule operations 和完整 checklist。
+其 JSON 只输出 insight operations、rule operations 和 checklist operations，
+最终 Tool Summary 由本地代码确定性应用这些操作后生成。
+运行时注入完整 Tool Summary，不限制各区块的条数。每轮应用完成后，本地代码
+使用配置的 embedding 对 Insight、Checklist 和 Rule 分别执行 cosine 语义去重；
+Rule 在 action 相似度不低于 `0.88` 且完整规则文本相似度不低于 `0.86` 时视为
+重复，不再把 condition 或 reason 作为单独硬门槛。重复项中优先保留操作步骤更
+完整、参数更具体且适用条件更明确的规则；完整度相同才保留较小的稳定 ID。
 阶段一的 analysis 与阶段二操作均保存在边版本中。
 
 同时记录：

@@ -20,7 +20,7 @@ python3 -m milestone_stage1.log_to_html \
 
 省略 `-o` 时，HTML 会生成在输入文件或目录旁边。单个运行日志会自动查找同题的 Baseline、Full 和相邻结构化产物。
 
-Tool Summary 的模型输出协议是 XML；写入 `graph.json` 和
-`episode_traces.jsonl` 前会解析为结构化的 `key_insights` 与
+Tool Summary 的模型输出协议是 JSON；写入 `graph.json` 和
+`episode_traces.jsonl` 前会校验并转换为结构化的 `key_insights` 与
 `checklist`。看板展示解析后的结构，并能从边版本和
 `failure_trajectory_ids` 重建边级失败学习记录。

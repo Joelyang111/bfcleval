@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
+from .config import ThresholdConfig
+from .embedding import Embedder
 from .graph_store import GraphStore
 from .memory_generator import MemoryGenerator
 from .schemas import (
@@ -13,6 +16,7 @@ from .schemas import (
     ToolSummary,
     dataclass_to_dict,
 )
+from .utils import cosine_similarity
 
 
 @dataclass
@@ -127,16 +131,26 @@ class EdgeMemoryManager:
             target_edge_id=target_edge_id,
         )
         summary = apply_tool_summary_update(prior_summary, update)
+        summary, deduplication = deduplicate_tool_summary(
+            summary,
+            self.graph.embedder,
+            self.graph.thresholds,
+        )
+        update = {
+            **update,
+            "local_deduplication": deduplication,
+        }
         operations = [
             *update["insight_operations"],
             *update["rule_operations"],
+            *update["checklist_operations"],
         ]
         operation_names = {
             str(item["operation"]).upper() for item in operations
         }
+        if deduplication["removed_count"]:
+            operation_names.add("DEDUP")
         checklist_changed = summary.checklist != prior_summary.checklist
-        if checklist_changed and not operation_names:
-            operation_names.add("REFINE")
         summary_operation = (
             "+".join(sorted(operation_names))
             or "KEEP"
@@ -144,6 +158,7 @@ class EdgeMemoryManager:
         reason = (
             f"{'successful' if trajectory_success else 'failed'} trajectory; "
             f"{len(operations)} item operation(s) applied; "
+            f"{deduplication['removed_count']} duplicate(s) removed; "
             f"checklist {'changed' if checklist_changed else 'unchanged'}"
         )
         if edge_is_new:
@@ -216,9 +231,16 @@ def apply_tool_summary_update(
     existing_summary: ToolSummary,
     update: dict[str, Any],
 ) -> ToolSummary:
-    """Apply ADD/REFINE/EDIT operations to insights and rules."""
+    """Apply LLM-selected operations to a Tool Summary deterministically."""
 
-    insights = [dict(item) for item in existing_summary.key_insights]
+    insights = [
+        {
+            "id": int(item["id"]),
+            "content": str(item["content"]).strip(),
+        }
+        for item in existing_summary.key_insights
+        if str(item.get("content", "")).strip()
+    ]
     by_id = {int(item["id"]): item for item in insights}
     next_id = max(by_id, default=0) + 1
     for raw_item in update["insight_operations"]:
@@ -227,7 +249,10 @@ def apply_tool_summary_update(
         content = str(item["content"]).strip()
         if operation == "ADD":
             if content and all(old["content"] != content for old in insights):
-                insight = {"id": next_id, "content": content}
+                insight = {
+                    "id": next_id,
+                    "content": content,
+                }
                 insights.append(insight)
                 by_id[next_id] = insight
                 next_id += 1
@@ -235,7 +260,19 @@ def apply_tool_summary_update(
             insight_id = int(item["insight_id"])
             if insight_id in by_id and content:
                 by_id[insight_id]["content"] = content
-    rules = [dict(item) for item in existing_summary.rules]
+    rules = [
+        {
+            "id": int(item["id"]),
+            "condition": str(item["condition"]).strip(),
+            "action": str(item["action"]).strip(),
+            "reason": str(item["reason"]).strip(),
+        }
+        for item in existing_summary.rules
+        if all(
+            str(item.get(key, "")).strip()
+            for key in ("condition", "action", "reason")
+        )
+    ]
     rules_by_id = {int(item["id"]): item for item in rules}
     next_rule_id = max(rules_by_id, default=0) + 1
     for raw_item in update["rule_operations"]:
@@ -274,15 +311,308 @@ def apply_tool_summary_update(
                         "reason": reason,
                     }
                 )
-    checklist = [
-        str(item).strip()
-        for item in update["checklist"]
-        if str(item).strip()
-    ]
+    checklist: list[str] = []
+    checklist_contents: set[str] = set()
+    for raw_item in existing_summary.checklist:
+        if isinstance(raw_item, dict):
+            content = str(raw_item.get("content", "")).strip()
+        else:
+            content = str(raw_item).strip()
+        if not content or content in checklist_contents:
+            continue
+        checklist.append(content)
+        checklist_contents.add(content)
+    for raw_item in update["checklist_operations"]:
+        item = dict(raw_item)
+        operation = str(item["operation"]).upper()
+        content = str(item["content"]).strip()
+        if (
+            operation == "ADD"
+            and content
+            and content not in checklist_contents
+        ):
+            checklist.append(content)
+            checklist_contents.add(content)
+        elif operation == "REMOVE" and content:
+            checklist = [
+                existing
+                for existing in checklist
+                if existing != content
+            ]
+            checklist_contents.discard(content)
     return ToolSummary(
         key_insights=insights,
         rules=rules,
-        checklist=list(dict.fromkeys(checklist)),
+        checklist=checklist,
+    )
+
+
+def deduplicate_tool_summary(
+    summary: ToolSummary,
+    embedder: Embedder,
+    thresholds: ThresholdConfig,
+) -> tuple[ToolSummary, dict[str, Any]]:
+    """Remove exact and semantically near-duplicate Tool Summary items."""
+
+    embedding_cache: dict[str, list[float]] = {}
+
+    def embedding(text: str) -> list[float]:
+        normalized = _normalized_dedup_text(text)
+        if normalized not in embedding_cache:
+            embedding_cache[normalized] = embedder.embed(text)
+        return embedding_cache[normalized]
+
+    insight_removals: list[dict[str, Any]] = []
+    kept_insights: list[dict[str, Any]] = []
+    for item in sorted(
+        (
+            {
+                "id": int(value["id"]),
+                "content": str(value["content"]).strip(),
+            }
+            for value in summary.key_insights
+        ),
+        key=lambda value: int(value["id"]),
+    ):
+        content = str(item["content"]).strip()
+        duplicate = _find_text_duplicate(
+            content,
+            kept_insights,
+            lambda value: str(value["content"]),
+            embedding,
+            thresholds.insight_dedup,
+        )
+        if duplicate is None:
+            kept_insights.append(item)
+            continue
+        kept, similarity = duplicate
+        insight_removals.append(
+            {
+                "removed_id": int(item["id"]),
+                "kept_id": int(kept["id"]),
+                "similarity": round(similarity, 6),
+            }
+        )
+
+    checklist_removals: list[dict[str, Any]] = []
+    kept_checklist: list[str] = []
+    for raw_item in summary.checklist:
+        if isinstance(raw_item, dict):
+            content = str(raw_item.get("content", "")).strip()
+        else:
+            content = str(raw_item).strip()
+        if not content:
+            continue
+        duplicate = _find_text_duplicate(
+            content,
+            kept_checklist,
+            str,
+            embedding,
+            thresholds.checklist_dedup,
+        )
+        if duplicate is None:
+            kept_checklist.append(content)
+            continue
+        kept, similarity = duplicate
+        checklist_removals.append(
+            {
+                "removed_content": content,
+                "kept_content": kept,
+                "similarity": round(similarity, 6),
+            }
+        )
+
+    rule_removals: list[dict[str, Any]] = []
+    kept_rules: list[dict[str, Any]] = []
+    for item in sorted(
+        (
+            {
+                "id": int(value["id"]),
+                "condition": str(value["condition"]).strip(),
+                "action": str(value["action"]).strip(),
+                "reason": str(value["reason"]).strip(),
+            }
+            for value in summary.rules
+        ),
+        key=lambda value: int(value["id"]),
+    ):
+        duplicates = _find_rule_duplicates(
+            item,
+            kept_rules,
+            embedding,
+            action_threshold=thresholds.rule_action_dedup,
+            combined_threshold=thresholds.rule_dedup,
+        )
+        if not duplicates:
+            kept_rules.append(item)
+            continue
+        winner = max(
+            [item, *(kept for kept, _ in duplicates)],
+            key=_rule_keeper_key,
+        )
+        similarity_by_id = {
+            int(kept["id"]): similarity
+            for kept, similarity in duplicates
+        }
+        for kept, _ in duplicates:
+            kept_rules.remove(kept)
+        kept_rules.append(winner)
+        for loser in [item, *(kept for kept, _ in duplicates)]:
+            if loser is winner:
+                continue
+            similarity = (
+                similarity_by_id.get(int(loser["id"]))
+                or similarity_by_id.get(int(winner["id"]))
+                or 1.0
+            )
+            rule_removals.append(
+                {
+                    "removed_id": int(loser["id"]),
+                    "kept_id": int(winner["id"]),
+                    "similarity": round(similarity, 6),
+                }
+            )
+
+    report = {
+        "insights": insight_removals,
+        "rules": rule_removals,
+        "checklist": checklist_removals,
+        "removed_count": (
+            len(insight_removals)
+            + len(rule_removals)
+            + len(checklist_removals)
+        ),
+    }
+    return (
+        ToolSummary(
+            key_insights=kept_insights,
+            rules=sorted(kept_rules, key=lambda item: int(item["id"])),
+            checklist=kept_checklist,
+        ),
+        report,
+    )
+
+def _normalized_dedup_text(text: str) -> str:
+    return " ".join(str(text).split()).casefold()
+
+
+def _find_text_duplicate(
+    candidate: str,
+    kept_items: list[Any],
+    text_of: Callable[[Any], str],
+    embedding: Callable[[str], list[float]],
+    threshold: float,
+) -> tuple[Any, float] | None:
+    normalized = _normalized_dedup_text(candidate)
+    candidate_embedding: list[float] | None = None
+    for kept in kept_items:
+        kept_text = text_of(kept)
+        if normalized == _normalized_dedup_text(kept_text):
+            return kept, 1.0
+        if candidate_embedding is None:
+            candidate_embedding = embedding(candidate)
+        similarity = cosine_similarity(
+            candidate_embedding,
+            embedding(kept_text),
+        )
+        if similarity >= threshold:
+            return kept, similarity
+    return None
+
+
+def _find_rule_duplicates(
+    candidate: dict[str, Any],
+    kept_rules: list[dict[str, Any]],
+    embedding: Callable[[str], list[float]],
+    *,
+    action_threshold: float,
+    combined_threshold: float,
+) -> list[tuple[dict[str, Any], float]]:
+    candidate_condition = str(candidate["condition"])
+    candidate_action = str(candidate["action"])
+    candidate_text = _rule_dedup_text(candidate)
+    duplicates: list[tuple[dict[str, Any], float]] = []
+    for kept in kept_rules:
+        kept_condition = str(kept["condition"])
+        kept_action = str(kept["action"])
+        kept_text = _rule_dedup_text(kept)
+        if (
+            _normalized_dedup_text(candidate_condition)
+            == _normalized_dedup_text(kept_condition)
+            and _normalized_dedup_text(candidate_action)
+            == _normalized_dedup_text(kept_action)
+        ):
+            duplicates.append((kept, 1.0))
+            continue
+        action_similarity = cosine_similarity(
+            embedding(candidate_action),
+            embedding(kept_action),
+        )
+        combined_similarity = cosine_similarity(
+            embedding(candidate_text),
+            embedding(kept_text),
+        )
+        if (
+            action_similarity >= action_threshold
+            and combined_similarity >= combined_threshold
+        ):
+            duplicates.append((kept, combined_similarity))
+    return duplicates
+
+
+def _rule_keeper_key(rule: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Prefer operational detail, then condition specificity, then lower ID."""
+
+    action = str(rule.get("action", ""))
+    condition = str(rule.get("condition", ""))
+    sequence_signals = len(
+        re.findall(
+            r"\b(?:first|then|next|before|after|finally|instead|followed by)\b",
+            action,
+            flags=re.IGNORECASE,
+        )
+    )
+    tool_calls = len(
+        re.findall(r"\b[a-z_][a-z0-9_.]*\s*\(", action, re.IGNORECASE)
+    )
+    named_arguments = len(
+        re.findall(r"\b[a-z_][a-z0-9_]*\s*=", action, re.IGNORECASE)
+    )
+    action_tokens = len(set(re.findall(r"[a-z0-9_./:-]+", action.casefold())))
+    condition_tokens = len(
+        set(re.findall(r"[a-z0-9_./:-]+", condition.casefold()))
+    )
+    condition_signals = len(
+        re.findall(
+            r"\b(?:when|if|after|before|once|while|unless)\b",
+            condition,
+            flags=re.IGNORECASE,
+        )
+    )
+    operation_detail = (
+        action_tokens
+        + 8 * tool_calls
+        + 5 * named_arguments
+        + 4 * sequence_signals
+    )
+    condition_detail = condition_tokens + 4 * condition_signals
+    try:
+        rule_id = int(rule.get("id", 0))
+    except (TypeError, ValueError):
+        rule_id = 0
+    return (
+        operation_detail,
+        condition_detail,
+        len(action) + len(condition),
+        -rule_id,
+    )
+
+
+def _rule_dedup_text(rule: dict[str, Any]) -> str:
+    return (
+        f"condition: {rule['condition']}\n"
+        f"action: {rule['action']}\n"
+        f"reason: {rule['reason']}"
     )
 
 

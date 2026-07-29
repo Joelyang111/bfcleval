@@ -6,6 +6,7 @@ from milestone_stage1.config import ThresholdConfig
 from milestone_stage1.edge_memory import (
     EdgeMemoryManager,
     apply_tool_summary_update,
+    deduplicate_tool_summary,
 )
 from milestone_stage1.embedding import Embedder
 from milestone_stage1.graph_store import GraphStore
@@ -34,6 +35,52 @@ class KeywordEmbedder(Embedder):
         if "alpha" in text:
             return [1.0, 0.0, 0.0]
         return [1.0, 0.0, 0.0]
+
+
+class SemanticDedupEmbedder(Embedder):
+    provider_name = "test"
+    model_name = "semantic-dedup-v1"
+
+    def embed(self, text: str) -> list[float]:
+        normalized = " ".join(text.lower().split())
+        groups = [
+            {
+                "verify exact account identity.",
+                "confirm the correct account identity.",
+            },
+            {
+                "confirm authorization before mutation.",
+            },
+            {
+                "account identity confirmed",
+                "correct account was confirmed",
+            },
+            {
+                "authorization confirmed",
+            },
+            {
+                "when changing an account.",
+                "before modifying an account.",
+            },
+            {
+                "inspect the account first.",
+                "verify the account before changing it.",
+            },
+            {
+                "when authorization is missing.",
+                "request authorization.",
+            },
+        ]
+        for index, group in enumerate(groups):
+            if normalized in group:
+                vector = [0.0] * 9
+                vector[index] = 1.0
+                return vector
+        if normalized.startswith("condition:"):
+            vector = [0.0] * 9
+            vector[7 if "account" in normalized else 8] = 1.0
+            return vector
+        return [0.0] * 8 + [1.0]
 
 
 def observation() -> TurnObservation:
@@ -131,6 +178,7 @@ class GraphStoreTests(unittest.TestCase):
             version.merge_update["target_edge_id"],
             first.edge.edge_id,
         )
+        self.assertIn("local_deduplication", version.merge_update)
 
         success_a2 = SuccessTrajectory(
             **{
@@ -206,8 +254,14 @@ class GraphStoreTests(unittest.TestCase):
     ) -> None:
         existing = ToolSummary(
             key_insights=[
-                {"id": 1, "content": "Verify identity before changes."},
-                {"id": 2, "content": "Confirm authorization."},
+                {
+                    "id": 1,
+                    "content": "Verify identity before changes.",
+                },
+                {
+                    "id": 2,
+                    "content": "Confirm authorization.",
+                },
             ],
             rules=[
                 {
@@ -217,7 +271,7 @@ class GraphStoreTests(unittest.TestCase):
                     "reason": "The target identity must be confirmed.",
                 }
             ],
-            checklist=["identity verified"],
+            checklist=["identity verified", "obsolete condition"],
         )
         updated = apply_tool_summary_update(
             existing,
@@ -258,9 +312,15 @@ class GraphStoreTests(unittest.TestCase):
                         "reason": "Unauthorized changes cannot be committed.",
                     },
                 ],
-                "checklist": [
-                    "identity verified",
-                    "authorization confirmed",
+                "checklist_operations": [
+                    {
+                        "operation": "ADD",
+                        "content": "authorization confirmed",
+                    },
+                    {
+                        "operation": "REMOVE",
+                        "content": "obsolete condition",
+                    },
                 ],
             },
         )
@@ -285,6 +345,142 @@ class GraphStoreTests(unittest.TestCase):
             updated.checklist,
             ["identity verified", "authorization confirmed"],
         )
+
+    def test_tool_summary_semantic_deduplication(self) -> None:
+        summary = ToolSummary(
+            key_insights=[
+                {
+                    "id": 1,
+                    "content": "Verify exact account identity.",
+                },
+                {
+                    "id": 2,
+                    "content": "Confirm the correct account identity.",
+                },
+                {
+                    "id": 3,
+                    "content": "Confirm authorization before mutation.",
+                },
+            ],
+            rules=[
+                {
+                    "id": 1,
+                    "condition": "When changing an account.",
+                    "action": "Inspect the account first.",
+                    "reason": "This confirms the intended target.",
+                },
+                {
+                    "id": 2,
+                    "condition": "Before modifying an account.",
+                    "action": "Verify the account before changing it.",
+                    "reason": "This avoids changing the wrong target.",
+                },
+                {
+                    "id": 3,
+                    "condition": "When authorization is missing.",
+                    "action": "Request authorization.",
+                    "reason": "Unauthorized changes must not proceed.",
+                },
+            ],
+            checklist=[
+                "account identity confirmed",
+                "correct account was confirmed",
+                "authorization confirmed",
+            ],
+        )
+
+        deduplicated, report = deduplicate_tool_summary(
+            summary,
+            SemanticDedupEmbedder(),
+            ThresholdConfig(),
+        )
+
+        self.assertEqual(
+            [item["id"] for item in deduplicated.key_insights],
+            [1, 3],
+        )
+        self.assertEqual(
+            [item["id"] for item in deduplicated.rules],
+            [2, 3],
+        )
+        self.assertEqual(
+            deduplicated.checklist,
+            ["account identity confirmed", "authorization confirmed"],
+        )
+        self.assertEqual(report["removed_count"], 3)
+        self.assertEqual(report["insights"][0]["kept_id"], 1)
+        self.assertEqual(report["rules"][0]["kept_id"], 2)
+
+    def test_rule_dedup_keeps_more_complete_newer_rule(self) -> None:
+        class SameEmbedder(Embedder):
+            provider_name = "test"
+            model_name = "same-v1"
+
+            def embed(self, text: str) -> list[float]:
+                return [1.0, 0.0]
+
+        summary = ToolSummary(
+            rules=[
+                {
+                    "id": 1,
+                    "condition": "When archiving a file.",
+                    "action": "Archive and rename it.",
+                    "reason": "The target requires an archived copy.",
+                },
+                {
+                    "id": 2,
+                    "condition": (
+                        "When project_summary.txt must be archived and "
+                        "renamed inside the archive directory."
+                    ),
+                    "action": (
+                        "First call cp(source='project_summary.txt', "
+                        "destination='archive'), then cd(folder='archive'), "
+                        "and finally call mv(source='project_summary.txt', "
+                        "destination='summary_2024.txt')."
+                    ),
+                    "reason": "The copy must exist in the target directory.",
+                },
+            ]
+        )
+
+        deduplicated, report = deduplicate_tool_summary(
+            summary,
+            SameEmbedder(),
+            ThresholdConfig(),
+        )
+
+        self.assertEqual([item["id"] for item in deduplicated.rules], [2])
+        self.assertEqual(report["rules"][0]["removed_id"], 1)
+        self.assertEqual(report["rules"][0]["kept_id"], 2)
+
+    def test_old_confidence_fields_are_ignored_when_loading(self) -> None:
+        summary = ToolSummary.from_dict(
+            {
+                "key_insights": [
+                    {"id": 1, "content": "Verify identity.", "confidence": 0.9}
+                ],
+                "rules": [
+                    {
+                        "id": 1,
+                        "condition": "When changing data.",
+                        "action": "Verify the target.",
+                        "reason": "Identity matters.",
+                        "confidence": 0.8,
+                    }
+                ],
+                "checklist": [
+                    {"content": "identity verified", "confidence": 0.7}
+                ],
+            }
+        )
+
+        self.assertEqual(
+            summary.key_insights,
+            [{"id": 1, "content": "Verify identity."}],
+        )
+        self.assertNotIn("confidence", summary.rules[0])
+        self.assertEqual(summary.checklist, ["identity verified"])
 
 
 if __name__ == "__main__":

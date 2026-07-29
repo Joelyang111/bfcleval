@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import is_dataclass
 from pathlib import Path
@@ -132,193 +131,199 @@ def parse_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _parse_xml_root(text: str, expected_tag: str) -> ET.Element:
-    """Parse one XML document, tolerating an optional Markdown XML fence."""
-
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(
-            r"^```(?:xml)?\s*",
-            "",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    try:
-        root = ET.fromstring(cleaned.strip())
-    except ET.ParseError as exc:
+def _require_exact_keys(
+    value: dict[str, Any],
+    required: set[str],
+    context: str,
+) -> None:
+    if set(value) != required:
         raise ValueError(
-            f"Invalid {expected_tag} XML output: {exc}"
-        ) from exc
-    if root.tag != expected_tag:
-        raise ValueError(
-            f"Expected root <{expected_tag}>, received <{root.tag}>."
+            f"{context} must contain exactly: {', '.join(sorted(required))}."
         )
-    return root
 
 
-def _element_text(element: ET.Element) -> str:
-    return "".join(element.itertext()).strip()
+def _non_empty_string(value: Any, context: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{context} must be a non-empty string.")
+    return value.strip()
 
 
-def _rule_fields(element: ET.Element, context: str) -> dict[str, str]:
-    if [child.tag for child in element] != [
-        "condition",
-        "action",
-        "reason",
-    ]:
-        raise ValueError(
-            f"{context} must contain condition, action, then reason."
-        )
-    fields = {
-        child.tag: _element_text(child)
-        for child in element
-    }
-    if not all(fields.values()):
-        raise ValueError(
-            f"{context} condition, action, and reason must not be empty."
-        )
-    return fields
+def _string_list(value: Any, context: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{context} must be an array.")
+    return [
+        _non_empty_string(item, f"{context} item")
+        for item in value
+    ]
 
 
-def _item_texts(parent: ET.Element, context: str) -> list[str]:
-    items = []
-    for element in parent:
-        if element.tag != "item":
-            raise ValueError(f"Only <item> elements are allowed in {context}.")
-        if content := _element_text(element):
-            items.append(content)
-    return items
-
-
-def parse_trajectory_summary_xml(text: str) -> dict[str, Any]:
-    root = _parse_xml_root(text, "trajectory_summary")
-    if [child.tag for child in root] != [
-        "analysis",
-        "insights",
-        "rules",
-        "checklist",
-    ]:
-        raise ValueError(
-            "Trajectory Summary XML must contain analysis, insights, rules, "
-            "then checklist."
-        )
-    analysis_element, insights_element, rules_element, checklist_element = root
-    analysis = _element_text(analysis_element)
-    if not analysis:
-        raise ValueError("Trajectory Summary analysis must not be empty.")
-
-    insights: list[str] = []
-    for element in insights_element:
-        if element.tag != "insight":
-            raise ValueError("Only <insight> elements are allowed in <insights>.")
-        if content := _element_text(element):
-            insights.append(content)
-
-    rules: list[dict[str, str]] = []
-    for element in rules_element:
-        if element.tag != "rule":
-            raise ValueError("Only <rule> elements are allowed in <rules>.")
-        rules.append(_rule_fields(element, "Trajectory rule"))
+def _rule_fields(value: Any, context: str) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{context} must be an object.")
+    required = {"condition", "action", "reason"}
+    _require_exact_keys(value, required, context)
     return {
-        "analysis": analysis,
-        "insights": insights,
-        "rules": rules,
-        "checklist": _item_texts(
-            checklist_element, "trajectory checklist"
+        key: _non_empty_string(value[key], f"{context} {key}")
+        for key in ("condition", "action", "reason")
+    }
+
+
+def _operation_name(value: Any, context: str) -> str:
+    operation = _non_empty_string(value, f"{context} operation").upper()
+    if operation.replace("_", " ") in {"NO OPERATION", "NONE"}:
+        return "NO OPERATION"
+    if operation not in {"ADD", "REFINE", "EDIT"}:
+        raise ValueError(f"Invalid {context} operation: {operation}")
+    return operation
+
+
+def _operation_id(value: Any, context: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{context} must be an integer.")
+    try:
+        identifier = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{context} must be an integer.") from exc
+    if identifier < 1:
+        raise ValueError(f"{context} must be a positive integer.")
+    return identifier
+
+
+def parse_trajectory_summary_json(text: str) -> dict[str, Any]:
+    parsed = parse_json_object(text)
+    _require_exact_keys(
+        parsed,
+        {"analysis", "insights", "rules", "checklist"},
+        "Trajectory Summary",
+    )
+    for key in ("insights", "rules", "checklist"):
+        if not isinstance(parsed[key], list):
+            raise ValueError(
+                f"Trajectory Summary {key} must be an array."
+            )
+    rules = parsed["rules"]
+    return {
+        "analysis": _non_empty_string(
+            parsed["analysis"], "Trajectory Summary analysis"
+        ),
+        "insights": _string_list(
+            parsed["insights"], "Trajectory Summary insights"
+        ),
+        "rules": [
+            _rule_fields(item, f"Trajectory rule {index}")
+            for index, item in enumerate(rules, start=1)
+        ],
+        "checklist": _string_list(
+            parsed["checklist"], "Trajectory Summary checklist"
         ),
     }
 
 
-def parse_tool_summary_merge_xml(text: str) -> dict[str, Any]:
-    root = _parse_xml_root(text, "tool_summary_update")
-    if [child.tag for child in root] != [
-        "insight_operations",
-        "rule_operations",
-        "checklist",
-    ]:
-        raise ValueError(
-            "Tool Summary update XML must contain insight_operations, "
-            "rule_operations, then checklist."
-        )
-    target_edge_id = str(root.get("target_edge_id", "")).strip()
-    if not target_edge_id:
-        raise ValueError(
-            "Tool Summary update is missing target_edge_id."
-        )
+def parse_tool_summary_merge_json(text: str) -> dict[str, Any]:
+    parsed = parse_json_object(text)
+    _require_exact_keys(
+        parsed,
+        {
+            "target_edge_id",
+            "insight_operations",
+            "rule_operations",
+            "checklist_operations",
+        },
+        "Tool Summary update",
+    )
+    target_edge_id = _non_empty_string(
+        parsed["target_edge_id"], "Tool Summary target_edge_id"
+    )
 
-    (
-        insight_operations_element,
-        rule_operations_element,
-        checklist_element,
-    ) = root
-
+    raw_insight_operations = parsed["insight_operations"]
+    if not isinstance(raw_insight_operations, list):
+        raise ValueError("Tool Summary insight_operations must be an array.")
     insight_operations: list[dict[str, Any]] = []
-    for element in insight_operations_element:
-        if element.tag != "operation":
-            raise ValueError(
-                "Only <operation> elements are allowed in insight_operations."
-            )
-        operation = element.get("type", "").upper()
-        if operation not in {"ADD", "REFINE", "EDIT"}:
-            raise ValueError(
-                f"Invalid Tool Summary insight operation: {operation}"
-            )
-        if [child.tag for child in element] != ["content"]:
-            raise ValueError(
-                "Each insight operation must contain exactly one content."
-            )
-        content = _element_text(element[0])
-        if not content:
-            raise ValueError(
-                "Tool Summary insight operation is missing content."
-            )
+    for index, raw_item in enumerate(raw_insight_operations, start=1):
+        context = f"Tool Summary insight operation {index}"
+        if not isinstance(raw_item, dict):
+            raise ValueError(f"{context} must be an object.")
+        operation = _operation_name(raw_item.get("operation"), context)
+        if operation == "NO OPERATION":
+            _require_exact_keys(raw_item, {"operation"}, context)
+            continue
+        required = {"operation", "content"}
+        if operation != "ADD":
+            required.add("insight_id")
+        _require_exact_keys(raw_item, required, context)
         item: dict[str, Any] = {
             "operation": operation,
-            "content": content,
+            "content": _non_empty_string(
+                raw_item["content"], f"{context} content"
+            ),
         }
         if operation != "ADD":
-            try:
-                item["insight_id"] = int(element.attrib["insight_id"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"{operation} insight operation is missing an integer "
-                    "insight_id."
-                ) from exc
+            item["insight_id"] = _operation_id(
+                raw_item["insight_id"], f"{context} insight_id"
+            )
         insight_operations.append(item)
 
+    raw_rule_operations = parsed["rule_operations"]
+    if not isinstance(raw_rule_operations, list):
+        raise ValueError("Tool Summary rule_operations must be an array.")
     rule_operations: list[dict[str, Any]] = []
-    for element in rule_operations_element:
-        if element.tag != "operation":
-            raise ValueError(
-                "Only <operation> elements are allowed in rule_operations."
+    for index, raw_item in enumerate(raw_rule_operations, start=1):
+        context = f"Tool Summary rule operation {index}"
+        if not isinstance(raw_item, dict):
+            raise ValueError(f"{context} must be an object.")
+        operation = _operation_name(raw_item.get("operation"), context)
+        if operation == "NO OPERATION":
+            _require_exact_keys(raw_item, {"operation"}, context)
+            continue
+        required = {"operation", "condition", "action", "reason"}
+        if operation != "ADD":
+            required.add("rule_id")
+        _require_exact_keys(raw_item, required, context)
+        fields = _rule_fields(
+            {
+                "condition": raw_item["condition"],
+                "action": raw_item["action"],
+                "reason": raw_item["reason"],
+            },
+            context,
+        )
+        item = {"operation": operation, **fields}
+        if operation != "ADD":
+            item["rule_id"] = _operation_id(
+                raw_item["rule_id"], f"{context} rule_id"
             )
-        operation = element.get("type", "").upper()
-        if operation not in {"ADD", "REFINE", "EDIT"}:
+        rule_operations.append(item)
+
+    raw_checklist_operations = parsed["checklist_operations"]
+    if not isinstance(raw_checklist_operations, list):
+        raise ValueError("Tool Summary checklist_operations must be an array.")
+    checklist_operations: list[dict[str, Any]] = []
+    for index, raw_item in enumerate(raw_checklist_operations, start=1):
+        context = f"Tool Summary checklist operation {index}"
+        if not isinstance(raw_item, dict):
+            raise ValueError(f"{context} must be an object.")
+        operation = _non_empty_string(
+            raw_item.get("operation"), f"{context} operation"
+        ).upper()
+        if operation not in {"ADD", "REMOVE"}:
             raise ValueError(
-                f"Invalid Tool Summary rule operation: {operation}"
+                f"Invalid {context} operation: {operation}"
             )
-        fields = _rule_fields(element, "Rule operation")
+        required = {"operation", "content"}
+        _require_exact_keys(raw_item, required, context)
         item = {
             "operation": operation,
-            **fields,
+            "content": _non_empty_string(
+                raw_item["content"], f"{context} content"
+            ),
         }
-        if operation != "ADD":
-            try:
-                item["rule_id"] = int(element.attrib["rule_id"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"{operation} rule operation is missing an integer rule_id."
-                ) from exc
-        rule_operations.append(item)
+        checklist_operations.append(item)
 
     return {
         "target_edge_id": target_edge_id,
         "insight_operations": insight_operations,
         "rule_operations": rule_operations,
-        "checklist": _item_texts(
-            checklist_element, "Tool Summary checklist"
-        ),
+        "checklist_operations": checklist_operations,
     }
 
 

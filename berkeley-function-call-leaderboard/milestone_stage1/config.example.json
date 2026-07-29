@@ -6,7 +6,11 @@
   "terminate_on_first_failure": true,
   "thresholds": {
     "situation_merge": 0.9,
-    "situation_retrieval": 0.0
+    "situation_retrieval": 0.0,
+    "insight_dedup": 0.92,
+    "checklist_dedup": 0.92,
+    "rule_dedup": 0.86,
+    "rule_action_dedup": 0.88
   },
   "generator": {
     "provider": "openai_compatible",

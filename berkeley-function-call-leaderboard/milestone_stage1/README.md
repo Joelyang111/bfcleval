@@ -38,7 +38,7 @@ checkers. It does not modify BFCL source files.
    parallel edge.
 6. A failed attempt is stored on the selected transition edge and immediately
    evolves that edge's Tool Summary through a trajectory Writer followed by
-   XML `ADD`/`REFINE`/`EDIT` merge operations. By
+   JSON `ADD`/`REFINE`/`EDIT` merge operations. By
    default it ends the episode; setting `terminate_on_first_failure=false`
    enables same-turn retries with the updated summary.
 7. Every episode resets the BFCL environment and chat state. Only graph memory

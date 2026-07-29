@@ -13,6 +13,10 @@ class ThresholdConfig:
 
     situation_merge: float = 0.90
     situation_retrieval: float = 0.0
+    insight_dedup: float = 0.92
+    checklist_dedup: float = 0.92
+    rule_dedup: float = 0.86
+    rule_action_dedup: float = 0.88
 
 
 @dataclass

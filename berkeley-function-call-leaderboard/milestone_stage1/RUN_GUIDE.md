@@ -116,9 +116,10 @@ agent.provider = gt
 默认使用 OpenAI-compatible LLM 生成 milestone 和 Tool Summary，并使用本地
 `all-MiniLM-L6-v2` 生成 384 维归一化 embedding。
 
-结构化输出格式为：milestone 和 Situation Summary 使用 JSON；轨迹知识提炼和
-Tool Summary 合并使用 XML。Tool Summary 包含带稳定 ID 的 insight、条件化 rule
-和 checklist，Writer 与 Merger 的中间结果同时写入边版本和 HTML 报告。
+结构化输出格式为：milestone、Situation Summary、轨迹知识提炼和
+Tool Summary 合并均使用 JSON。Tool Summary 包含带稳定 ID 的 insight、条件化 rule
+和 checklist。执行时注入检索到的完整 Tool Summary，不限制 insight、rule 或
+checklist 的条数。Writer 与 Merger 的中间结果同时写入边版本和 HTML 报告。
 
 主要参数：
 
@@ -129,7 +130,11 @@ Tool Summary 合并使用 XML。Tool Summary 包含带稳定 ID 的 insight、�
   "terminate_on_first_failure": true,
   "thresholds": {
     "situation_merge": 0.9,
-    "situation_retrieval": 0.0
+    "situation_retrieval": 0.0,
+    "insight_dedup": 0.92,
+    "checklist_dedup": 0.92,
+    "rule_dedup": 0.86,
+    "rule_action_dedup": 0.88
   },
   "agent": {
     "max_steps_per_turn": 20
@@ -144,6 +149,10 @@ Tool Summary 合并使用 XML。Tool Summary 包含带稳定 ID 的 insight、�
 - `terminate_on_first_failure=true`：一次失败后立即结束当前 episode，开始下一轮；
 - `situation_merge`：新成功情景与已有边情景的合并阈值；
 - `situation_retrieval`：执行前检索边时的最低情景相似度；
+- `insight_dedup`：每轮更新后 Insight 语义去重阈值；
+- `checklist_dedup`：每轮更新后 Checklist 语义去重阈值；
+- `rule_action_dedup`：Rule 的 action 语义相似度阈值；
+- `rule_dedup`：Rule 完整文本的组合语义相似度阈值；
 - `max_steps_per_turn`：BFCL turn 的步数设置，代码会限制在 BFCL 官方上限内。
 
 BFCL 官方设置为 `MAXIMUM_STEP_LIMIT=20`。官方实现使用 `range(limit + 1)`，因此实际允许索引 `0..20` 的最多 21 次累计模型查询机会。失败重试不会刷新这份预算。

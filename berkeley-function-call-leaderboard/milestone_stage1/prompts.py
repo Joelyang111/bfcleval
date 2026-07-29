@@ -106,25 +106,24 @@ Rules may mention a specific operation, argument constraint, ordering dependency
 
 Do not infer facts from an attempted call alone. Support every candidate with tool results, validation evidence, or observable state changes.
 
-Return XML only with exactly this structure:
-<trajectory_summary>
-  <analysis>Brief causal analysis of the outcome.</analysis>
-  <insights>
-    <insight>Optional high-level reusable principle.</insight>
-  </insights>
-  <rules>
-    <rule>
-      <condition>Observable situation in which the rule applies.</condition>
-      <action>Concrete imperative guidance.</action>
-      <reason>Causal reason for the guidance.</reason>
-    </rule>
-  </rules>
-  <checklist>
-    <item>Observable completion condition.</item>
-  </checklist>
-</trajectory_summary>
+Return JSON only with exactly this structure:
+{
+  "analysis": "Brief causal analysis of the outcome.",
+  "insights": ["Optional high-level reusable principle."],
+  "rules": [
+    {
+      "condition": "Observable situation in which the rule applies.",
+      "action": "Concrete imperative guidance.",
+      "reason": "Causal reason for the guidance."
+    }
+  ],
+  "checklist": ["Observable completion condition."]
+}
 
-Return <insights />, <rules />, or <checklist /> when the trajectory provides no supported knowledge for that section. The analysis element is required. Do not include Markdown fences or text outside <trajectory_summary>. Escape XML-reserved characters in text values."""
+Use an empty array for insights, rules, or checklist when the trajectory
+provides no supported knowledge for that section. The analysis string is
+required and must not be empty. Do not include Markdown fences or text outside
+the JSON object."""
 
 
 TRAJECTORY_WRITER_SUCCESS_PROMPT = """The supplied trajectory succeeded.
@@ -141,7 +140,7 @@ Reason: explain why the action improves correctness, reliability, or efficiency.
 
 Generate an Insight only when the Winning Move supports a broader principle that is not already expressed by the Rule. Add checklist items only for observable conditions confirmed before the target milestone was achieved.
 
-In the analysis, briefly state why the trajectory succeeded and identify the Winning Move. Follow the XML structure defined in the common Writer prompt."""
+In the analysis, briefly state why the trajectory succeeded and identify the Winning Move. Follow the JSON structure defined in the common Writer prompt."""
 
 
 TRAJECTORY_WRITER_FAILURE_PROMPT = """The supplied trajectory failed.
@@ -162,7 +161,7 @@ Reason: explain how the Breakpoint caused the failure and why the correction pre
 
 Generate an Insight only when the failure supports a broader principle not already expressed by the Rule. Add checklist items only for missing or contradicted observable conditions required before the target milestone.
 
-In the analysis, briefly state the preserved successful prefix, earliest Breakpoint, and causal difference from the successful reference. Follow the XML structure defined in the common Writer prompt."""
+In the analysis, briefly state the preserved successful prefix, earliest Breakpoint, and causal difference from the successful reference. Follow the JSON structure defined in the common Writer prompt."""
 
 
 def trajectory_writer_system_prompt(trajectory_success: bool) -> str:
@@ -197,12 +196,12 @@ def trajectory_writer_user_prompt(payload: dict) -> str:
 {outcome}
 【{trajectory_label}】
 {canonical_json(payload["trajectory"])}
-{failure_section}Return the trajectory_summary XML."""
+{failure_section}Return the trajectory summary JSON."""
 
 
 TOOL_SUMMARY_MERGER_PROMPT = """You are a Tool Summary merge and refinement module.
 
-The system context contains every existing Tool Summary in the current memory graph. Exactly one Tool Summary is marked as the target. Use non-target summaries only to detect duplication, inconsistent wording, and overly edge-specific claims. Modify only the target summary.
+The system context contains every existing Tool Summary in the current memory graph. Exactly one Tool Summary is marked as the target. Use non-target summaries only to detect duplication, inconsistent wording, and overly edge-specific claims. Emit operations only for the target summary; never directly rewrite any Tool Summary.
 
 A Tool Summary has three blocks:
 - key_insights: high-level reusable decision principles;
@@ -218,40 +217,78 @@ NO OPERATION: the candidate is already covered, unsupported, redundant, trajecto
 
 REFINE strengthens valid knowledge. EDIT corrects invalid or misleading knowledge.
 
-Do not duplicate the same knowledge across Insights and Rules. Preserve concrete failure-avoidance operations and successful Winning Moves when supported by evidence. Return the complete checklist for the target summary: preserve supported existing conditions, add newly supported observable conditions, and remove only exact duplicates or conditions contradicted by stronger evidence.
+Do not duplicate the same knowledge across Insights and Rules. Preserve concrete failure-avoidance operations and successful Winning Moves when supported by evidence.
+
+For Checklist candidates, emit ADD only for a supported observable condition not already present in the target checklist. Emit REMOVE only for the exact content of an existing target checklist item that is contradicted by stronger evidence. Do not remove an item merely because the current trajectory does not mention it.
 
 All operation IDs refer only to items in the target Tool Summary.
 
-Return XML only with exactly this structure:
-<tool_summary_update target_edge_id="...">
-  <insight_operations>
-    <operation type="ADD"><content>...</content></operation>
-    <operation type="REFINE" insight_id="1"><content>...</content></operation>
-    <operation type="EDIT" insight_id="2"><content>...</content></operation>
-  </insight_operations>
-  <rule_operations>
-    <operation type="ADD">
-      <condition>...</condition>
-      <action>...</action>
-      <reason>...</reason>
-    </operation>
-    <operation type="REFINE" rule_id="1">
-      <condition>...</condition>
-      <action>...</action>
-      <reason>...</reason>
-    </operation>
-    <operation type="EDIT" rule_id="2">
-      <condition>...</condition>
-      <action>...</action>
-      <reason>...</reason>
-    </operation>
-  </rule_operations>
-  <checklist>
-    <item>...</item>
-  </checklist>
-</tool_summary_update>
+Return operations only. Do not return or rewrite the final Tool Summary; the caller will apply the operations deterministically.
 
-Return <insight_operations /> or <rule_operations /> when no operation is needed for that block. Do not include Markdown fences or text outside <tool_summary_update>. Escape XML-reserved characters in text values."""
+Return JSON only with exactly this structure:
+{
+  "target_edge_id": "...",
+  "insight_operations": [
+    {
+      "operation": "ADD",
+      "content": "..."
+    },
+    {
+      "operation": "REFINE",
+      "insight_id": 1,
+      "content": "..."
+    },
+    {
+      "operation": "EDIT",
+      "insight_id": 2,
+      "content": "..."
+    }
+  ],
+  "rule_operations": [
+    {
+      "operation": "ADD",
+      "condition": "...",
+      "action": "...",
+      "reason": "..."
+    },
+    {
+      "operation": "REFINE",
+      "rule_id": 1,
+      "condition": "...",
+      "action": "...",
+      "reason": "..."
+    },
+    {
+      "operation": "EDIT",
+      "rule_id": 2,
+      "condition": "...",
+      "action": "...",
+      "reason": "..."
+    }
+  ],
+  "checklist_operations": [
+    {
+      "operation": "ADD",
+      "content": "..."
+    },
+    {
+      "operation": "REMOVE",
+      "content": "Exact existing checklist item to remove."
+    }
+  ]
+}
+
+Every ADD insight operation must contain exactly operation and content.
+Every REFINE or EDIT insight operation must contain exactly
+operation, insight_id, and content. Every ADD rule operation must contain
+exactly operation, condition, action, and reason. Every REFINE or
+EDIT rule operation must contain exactly operation, rule_id, condition, action,
+and reason. Every ADD checklist operation must contain exactly operation,
+and content. Every REMOVE checklist operation must contain exactly operation
+and content.
+Do not emit example or placeholder operations. Use an empty array when no
+operation is needed for a block. Do not include Markdown fences or text outside
+the JSON object."""
 
 
 def tool_summary_merger_system_prompt(
@@ -268,7 +305,7 @@ def tool_summary_merger_user_prompt(payload: dict) -> str:
 {payload["target_edge_id"]}
 【Candidate Trajectory Summary】
 {canonical_json(payload["trajectory_summary"])}
-Merge the candidate into the target Tool Summary and return the tool_summary_update XML."""
+Merge the candidate into the target Tool Summary and return the Tool Summary update JSON."""
 
 
 MEMORY_INJECTION_SYSTEM_PROMPT = """You are currently executing a tool-use task.
@@ -277,7 +314,7 @@ The current milestone is confirmed state. Preserve work that is already complete
 The retrieved Tool Summary is guidance, not a mandatory tool sequence:
 - Use key_insights as high-level decision principles when choosing the next action.
 - Use each rule's condition and reason together with the current request, environment state, available tools, and observed results to judge relevance. If the current situation matches or is meaningfully similar, use the rule's action as guidance. Consider and combine multiple relevant rules when useful.
-- Use the checklist as observable completion criteria. Confirm each applicable item from tool results or environment state rather than assumption. If a prerequisite is not satisfied and could affect the outcome, satisfy it before proceeding.
+- Use the checklist as observable completion criteria. Checklist items are required conditions, not claims that they have already been completed. Confirm each applicable item from tool results or environment state rather than assumption. If an applicable item is not yet satisfied, consider completing it before finishing.
 
 Prefer the shortest action sequence supported by current evidence. Reuse valid tool results and preserve successful partial progress. If a memory is irrelevant, conflicts with stronger current evidence, or refers to unavailable capabilities, ignore it and reason from the current task state."""
 

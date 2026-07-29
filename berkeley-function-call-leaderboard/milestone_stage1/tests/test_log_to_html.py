@@ -78,7 +78,7 @@ def run(mode: str, successes: list[bool]) -> RunData:
                                     "target_edge_id": "e_m0_m1_0",
                                     "insight_operations": [],
                                     "rule_operations": [],
-                                    "checklist": [],
+                                    "checklist_operations": [],
                                 }
                                 if mode == "full" and success
                                 else {}

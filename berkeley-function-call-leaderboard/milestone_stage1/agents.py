@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.error
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -171,7 +172,18 @@ class CustomBFCLModelAgent(AgentPolicy):
             else max(1, max_query_steps)
         )
         for _ in range(query_limit):
-            step = self.client.query(self.context)
+            try:
+                step = self.client.query(self.context)
+            except (RuntimeError, urllib.error.URLError) as exc:
+                output.query_steps += 1
+                output.raw_responses.append(
+                    {
+                        "error": "model_request_failed",
+                        "detail": str(exc),
+                    }
+                )
+                output.force_quit = True
+                break
             output.query_steps += 1
             output.raw_responses.append(step.raw)
             output.input_tokens += int(step.input_tokens)
