@@ -7,7 +7,7 @@
 1. 在每轮工具执行前向 agent 提供当前 milestone，是否能提高早期任务正确率。
 2. 将成功轨迹总结为边知识并跨 episode 累积后，后续 episode 的正确率是否逐渐提高。
 
-milestone 的粒度是 **一个 user turn 对应一个 milestone 判断**，不是每次工具调用对应一个 milestone。
+milestone 的粒度是 **一次完整 turn 执行尝试对应一个 milestone 判断**，不是每次工具调用对应一个 milestone；同一 turn 失败后重试时会为新尝试重新生成。
 
 任务成功与否只使用 BFCL 官方 ground truth checker 判断。Embedding 用于
 Situation Summary 出边检索和边合并，不作为任务成功指标。
@@ -204,13 +204,14 @@ baseline:
 
 milestone_only:
     当前 milestone
-    目标 milestone
 
 full:
     当前 milestone
-    目标 milestone
     检索边的 Tool Summary
 ```
+
+`target_milestone` 只作为 Situation Summary prompt 的输入，用来生成
+`pending_objective`；它不直接注入执行 agent，也不出现在 Situation Summary 输出中。
 
 失败经验不会以原始轨迹单独注入。失败轨迹先被归纳为可复用的
 `ADD/EDIT` insight 和 checklist，再通过更新后的 Tool Summary 注入。
@@ -245,7 +246,8 @@ full:
 }
 ```
 
-online milestone 使用与 GT milestone 相同的四字段 JSON。它表达模型实际完成了
+online milestone 使用与 GT milestone 相同的三字段 JSON（`stage`、
+`progress`、`current_state`）。它表达模型实际完成了
 什么，不能使用 GT 工具调用替代模型调用。
 
 ---

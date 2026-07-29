@@ -22,9 +22,10 @@ checkers. It does not modify BFCL source files.
 
 ## Design invariants
 
-1. Ground-truth calls are used only for offline graph construction and teacher
-   validation. Online milestone extraction receives the agent's actual calls.
-2. Milestones are generated once per user turn, not per tool step.
+1. Ground-truth calls are used for offline graph construction and as a
+   same-turn diagnostic reference when a failed trajectory evolves an edge.
+   Online milestone extraction always receives the agent's actual calls.
+2. Milestones are generated once per execution attempt, not per tool step.
 3. `NO_NEW_MILESTONE` is represented by a self-loop.
 4. Online milestone text is trajectory evidence, not a navigation key. Before
    execution, Situation Summary similarity selects one of the current node's
