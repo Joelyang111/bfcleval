@@ -17,7 +17,7 @@ RUN_NAME_RE = re.compile(
     r"_(?P<mode>baseline|milestone_only|full)(?:_\d+)?(?:_retry\d+)?$"
 )
 SHORT_RUN_NAME_RE = re.compile(
-    r"^base(?P<number>\d+)_(?P<mode>baseline|milestone_only|full)"
+    r"^base_?(?P<number>\d+)_(?P<mode>baseline|milestone_only|full)"
     r"(?:_\d+)?(?:_attempt\d+)?$"
 )
 EPISODE_LINE_RE = re.compile(
@@ -238,7 +238,10 @@ def _candidate_result_dirs(input_path: Path) -> list[Path]:
                     path
                     for path in results.iterdir()
                     if path.is_dir()
-                    and (not case_id or path.name.startswith(case_id + "_"))
+                    and (
+                        not case_id
+                        or _case_from_name(path.name) == case_id
+                    )
                 )
         try:
             text = input_path.read_text(

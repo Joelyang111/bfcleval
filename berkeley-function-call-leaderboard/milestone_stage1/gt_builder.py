@@ -4,12 +4,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .bfcl_adapter import BFCLCase, BFCLSession
-from .edge_memory import EdgeMemoryManager
 from .graph_store import GraphStore
 from .memory_generator import MemoryGenerator
 from .schemas import (
     NO_NEW_MILESTONE,
-    SuccessTrajectory,
     TurnObservation,
     TurnTimelineEntry,
 )
@@ -25,7 +23,6 @@ class GroundTruthGraphBuilder:
         self.case = case
         self.graph = graph
         self.generator = generator
-        self.edge_manager = EdgeMemoryManager(graph, generator)
 
     def build(self) -> GraphStore:
         if self.graph.data.nodes or self.graph.data.timeline:
@@ -39,7 +36,6 @@ class GroundTruthGraphBuilder:
         current_node = "m0"
         milestone_texts = [self.graph.data.nodes[current_node].milestone_text]
         conversation_history: list[dict[str, Any]] = []
-        existing_situation = None
         next_node_index = 1
 
         for turn_index in range(self.case.turn_count):
@@ -71,17 +67,6 @@ class GroundTruthGraphBuilder:
                 available_functions=prepared.available_function_names,
                 conversation_history=list(conversation_history),
             )
-            situation_observation = TurnObservation(
-                turn_index=turn_index,
-                current_query=prepared.messages,
-                previous_milestones=list(milestone_texts),
-                state_before=state_before,
-                state_after=state_before,
-                tool_calls=[],
-                tool_results=[],
-                available_functions=prepared.available_function_names,
-                conversation_history=list(conversation_history),
-            )
             milestone_text = self.generator.extract_milestone(observation).strip()
             source_node = current_node
             if milestone_text == NO_NEW_MILESTONE:
@@ -97,26 +82,6 @@ class GroundTruthGraphBuilder:
                 milestone_texts.append(milestone_text)
                 transition_type = "advance"
 
-            situation = self.generator.summarize_situation(
-                situation_observation,
-                self.graph.data.nodes[target_node].milestone_text,
-                existing=existing_situation,
-            )
-            existing_situation = situation
-            success = SuccessTrajectory(
-                trajectory_id=f"gt_turn_{turn_index}",
-                episode_index=-1,
-                turn_index=turn_index,
-                source_node=source_node,
-                target_node=target_node,
-                observation=observation,
-                milestone_text=milestone_text,
-                match_score=1.0,
-                match_margin=1.0,
-                bfcl_validation=validation,
-                source="bfcl_gt",
-            )
-            self.edge_manager.record_success(success, situation)
             self.graph.add_timeline_entry(
                 TurnTimelineEntry(
                     turn_index=turn_index,
@@ -141,7 +106,7 @@ class GroundTruthGraphBuilder:
                 "turn_count": self.case.turn_count,
                 "node_count": len(self.graph.data.nodes),
                 "edge_count": len(self.graph.data.edges),
-                "builder": "bfcl_ground_truth",
+                "builder": "bfcl_ground_truth_milestones_only",
             }
         )
         return self.graph

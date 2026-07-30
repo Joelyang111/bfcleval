@@ -61,6 +61,10 @@ class EpisodeRunner:
         existing_situation = None
         turn_results: list[EpisodeTurnResult] = []
         first_failure: int | None = None
+        # A milestones-only graph has no edge coverage yet. Keep the first
+        # online episode on the immutable timeline fallback so that it creates
+        # one edge per observed transition before retrieval is enabled.
+        bootstrap_edges = not self.graph.data.edges
 
         for turn_index, timeline in enumerate(self.graph.data.timeline):
             if timeline.source_node != current_node:
@@ -89,15 +93,21 @@ class EpisodeRunner:
                 existing=existing_situation,
             )
             existing_situation = situation
-            edge, retrieval_similarity = self.graph.retrieve_edge(
-                current_node, situation
-            )
+            if bootstrap_edges:
+                edge, retrieval_similarity = None, 0.0
+            else:
+                edge, retrieval_similarity = self.graph.retrieve_edge(
+                    current_node, situation
+                )
             gt_outputs = session.execute_gt_turn(turn_index)
             ground_truth_trajectory = session.ground_truth_turn_trajectory(
                 turn_index,
                 prepared.messages,
                 prepared.available_function_names,
                 gt_outputs,
+            )
+            ground_truth_trajectory["trajectory_id"] = (
+                f"gt_turn_{turn_index}"
             )
             transition_target = (
                 edge.target if edge is not None else expected_target

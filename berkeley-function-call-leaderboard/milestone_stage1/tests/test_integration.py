@@ -121,19 +121,17 @@ class BFCLIntegrationTests(unittest.TestCase):
         self.assertEqual(len(graph.data.timeline), 4)
         self.assertEqual(len(graph.data.nodes), 5)
         initial_edges = len(graph.data.edges)
-        initial_versions = sum(
-            len(edge.versions) for edge in graph.data.edges.values()
-        )
+        self.assertEqual(initial_edges, 0)
         runner = EpisodeRunner(
             self.case, graph, RuleBasedMemoryGenerator(), config
         )
         episodes = runner.run_many(2)
         self.assertTrue(all(item.success for item in episodes))
         self.assertEqual(len(graph.data.nodes), 5)
-        self.assertEqual(len(graph.data.edges), initial_edges)
+        self.assertEqual(len(graph.data.edges), len(graph.data.timeline))
         self.assertGreater(
             sum(len(edge.versions) for edge in graph.data.edges.values()),
-            initial_versions,
+            len(graph.data.edges),
         )
         self.assertTrue(episodes[0].turns[0].memory_retrieval["enabled"])
         self.assertEqual(
@@ -162,6 +160,9 @@ class BFCLIntegrationTests(unittest.TestCase):
     def test_failed_turn_updates_the_selected_edge(self) -> None:
         graph, config = self.build_graph()
         generator = CapturingRuleBasedMemoryGenerator()
+        EpisodeRunner(
+            self.case, graph, generator, config
+        ).run_episode(0)
         selected_edge = next(
             edge
             for edge in graph.data.edges.values()
@@ -175,12 +176,12 @@ class BFCLIntegrationTests(unittest.TestCase):
             config,
             agent_factory=lambda _: ScriptedAgent({}),
         )
-        episode = runner.run_episode(0)
+        episode = runner.run_episode(1)
         self.assertFalse(episode.success)
         self.assertEqual(episode.first_failure_turn, 0)
         self.assertEqual(len(graph.data.failed_trajectories), 1)
         failure = graph.data.failed_trajectories[
-            "failure_0_0_attempt_0"
+            "failure_1_0_attempt_0"
         ]
         self.assertEqual(failure.source_node, "m0")
         self.assertEqual(failure.target_node, "m2")
@@ -208,14 +209,14 @@ class BFCLIntegrationTests(unittest.TestCase):
         self.assertEqual(
             sum(
                 int(item["target"])
-                for item in generator.merge_contexts[0]
+                for item in generator.merge_contexts[-1]
             ),
             1,
         )
         self.assertTrue(
             all(
                 "tool_summary" in item
-                for item in generator.merge_contexts[0]
+                for item in generator.merge_contexts[-1]
             )
         )
         self.assertIn(
@@ -240,7 +241,7 @@ class BFCLIntegrationTests(unittest.TestCase):
                 loaded.data.edges[edge.edge_id].failure_trajectory_ids,
             )
         self.assertIn(
-            "failure_0_0_attempt_0",
+            "failure_1_0_attempt_0",
             episode.turns[0].memory_update[
                 "failure_trajectory_ids"
             ],
@@ -318,6 +319,9 @@ class BFCLIntegrationTests(unittest.TestCase):
 
     def test_successful_turn_follows_the_situation_selected_edge(self) -> None:
         graph, config = self.build_graph()
+        EpisodeRunner(
+            self.case, graph, RuleBasedMemoryGenerator(), config
+        ).run_episode(0)
         config.mode = "baseline"
         graph.thresholds.situation_retrieval = -1.0
         first_edge = next(
