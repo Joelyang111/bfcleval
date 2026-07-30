@@ -211,9 +211,10 @@ full:
 `target_milestone` 只作为 Situation Summary prompt 的输入，用来生成
 `pending_objective`；它不直接注入执行 agent，也不出现在 Situation Summary 输出中。
 
-失败经验不会以原始轨迹单独注入。Writer 会将失败轨迹与同 turn 的 GT 成功
-轨迹对照，提炼 Breakpoint、correction rule、insight 和 checklist；Merger 再
-结合全图 Tool Summary 生成 `ADD/REFINE/EDIT`，通过更新后的摘要注入。
+失败经验不会以原始轨迹单独注入。Writer 只根据失败轨迹、失败原因、工具结果、
+状态变化、验证证据以及 source/target milestone 自行定位 Breakpoint，并提炼
+correction rule、insight 和 checklist；Writer 不接收同 turn 的 GT 成功轨迹。
+Merger 再结合全图 Tool Summary 生成 `ADD/REFINE/EDIT`，通过更新后的摘要注入。
 
 ### 6.4 模型执行工具
 

@@ -52,29 +52,18 @@ class EdgeMemoryManager:
         self,
         failure: FailureTrajectory,
         situation: SituationSummary,
-        reference_successful_trajectory: dict[str, Any] | None = None,
     ) -> EdgeUpdateResult:
-        success = self.graph.data.successful_trajectories.get(
-            f"gt_turn_{failure.turn_index}"
+        trajectory = dataclass_to_dict(failure)
+        trajectory["bfcl_validation"] = _failure_validation_for_writer(
+            failure.bfcl_validation
         )
-        if reference_successful_trajectory is None:
-            reference = (
-                dataclass_to_dict(success)
-                if success is not None
-                else {}
-            )
-        else:
-            reference = dict(reference_successful_trajectory)
-        if success is not None and reference:
-            reference.setdefault("trajectory_id", success.trajectory_id)
         result = self._record_trajectory(
             source=failure.source_node,
             target=failure.target_node,
             trajectory_id=failure.trajectory_id,
-            trajectory=dataclass_to_dict(failure),
+            trajectory=trajectory,
             trajectory_success=False,
             failure_reason=_failure_reason(failure),
-            reference_successful_trajectory=reference,
             situation=situation,
         )
         self.graph.add_failure(failure)
@@ -90,7 +79,6 @@ class EdgeMemoryManager:
         trajectory_success: bool,
         situation: SituationSummary,
         failure_reason: str | None = None,
-        reference_successful_trajectory: dict[str, Any] | None = None,
     ) -> EdgeUpdateResult:
         existing, similarity = self.graph.find_situation_edge(
             source, target, situation
@@ -111,15 +99,10 @@ class EdgeMemoryManager:
             trajectory,
             trajectory_success,
             failure_reason,
-            reference_successful_trajectory,
             source_milestone=source_text,
             target_milestone=target_text,
         )
-        reference_trajectory_id = str(
-            (reference_successful_trajectory or {}).get(
-                "trajectory_id", ""
-            )
-        )
+        reference_trajectory_id = ""
         all_tool_summaries = self._all_tool_summaries(
             target_edge_id=target_edge_id,
             source=source,
@@ -628,3 +611,24 @@ def _failure_reason(failure: FailureTrajectory) -> str:
         if validation.get(key):
             return str(validation[key])
     return "BFCL turn validation failed."
+
+
+def _failure_validation_for_writer(
+    validation: dict[str, Any],
+) -> dict[str, Any]:
+    """Expose failure diagnostics without leaking ground-truth evidence."""
+
+    allowed_keys = (
+        "valid",
+        "error_type",
+        "error_message",
+        "failure_reason",
+        "reason",
+        "error",
+        "message",
+    )
+    return {
+        key: validation[key]
+        for key in allowed_keys
+        if validation.get(key) is not None
+    }

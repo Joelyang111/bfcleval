@@ -145,13 +145,13 @@ In the analysis, briefly state why the trajectory succeeded and identify the Win
 
 TRAJECTORY_WRITER_FAILURE_PROMPT = """The supplied trajectory failed.
 
-A Ground-Truth Successful Trajectory for the same transition may be provided as positive reference evidence. It represents one valid execution, not a mandatory sequence.
+Analyze the failed trajectory on its own. Use only the failed trajectory, failure reason, source and target milestones, tool results, validation evidence, and observable state changes.
 
 1. Locate the Breakpoint
 
-Compare the failed trajectory with the successful reference. Preserve calls, results, and state changes that were already correct. Then find the earliest causal difference that led to failure, such as a wrong tool or argument, missing prerequisite, incorrect order, unnecessary transformation, unsupported assumption, missing verification, or wrong transition target.
+Preserve calls, results, and state changes that were already correct. Then find the earliest observable decision or operation that caused or materially contributed to failure, such as a wrong tool or argument, missing prerequisite, incorrect order, unnecessary transformation, unsupported assumption, missing verification, or wrong transition target.
 
-Do not treat every syntactic difference from the ground truth as an error. A difference is causal only when supported by tool results, state changes, validation, or the failure reason.
+Do not infer the intended correction from the failed call alone. A suspected Breakpoint or correction is supported only when justified by tool results, state changes, validation evidence, the failure reason, or the requirements of the target milestone. If the evidence is insufficient, state the uncertainty in the analysis and omit unsupported candidate knowledge.
 
 2. Generate a Correction Rule
 
@@ -161,7 +161,7 @@ Reason: explain how the Breakpoint caused the failure and why the correction pre
 
 Generate an Insight only when the failure supports a broader principle not already expressed by the Rule. Add checklist items only for missing or contradicted observable conditions required before the target milestone.
 
-In the analysis, briefly state the preserved successful prefix, earliest Breakpoint, and causal difference from the successful reference. Follow the JSON structure defined in the common Writer prompt."""
+In the analysis, briefly state the preserved successful prefix, earliest Breakpoint, and evidence showing how it caused or contributed to the failure. Follow the JSON structure defined in the common Writer prompt."""
 
 
 def trajectory_writer_system_prompt(trajectory_success: bool) -> str:
@@ -185,8 +185,6 @@ def trajectory_writer_user_prompt(payload: dict) -> str:
         failure_section = f"""
 【Failure Reason】
 {payload.get("failure_reason") or "Not available; use only observable evidence."}
-【Ground-Truth Successful Trajectory】
-{canonical_json(payload.get("reference_successful_trajectory", {}))}
 """
     return f"""【Source Milestone】
 {payload["source_milestone"]}

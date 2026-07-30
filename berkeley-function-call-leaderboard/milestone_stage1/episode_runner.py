@@ -100,15 +100,6 @@ class EpisodeRunner:
                     current_node, situation
                 )
             gt_outputs = session.execute_gt_turn(turn_index)
-            ground_truth_trajectory = session.ground_truth_turn_trajectory(
-                turn_index,
-                prepared.messages,
-                prepared.available_function_names,
-                gt_outputs,
-            )
-            ground_truth_trajectory["trajectory_id"] = (
-                f"gt_turn_{turn_index}"
-            )
             transition_target = (
                 edge.target if edge is not None else expected_target
             )
@@ -318,7 +309,6 @@ class EpisodeRunner:
                     updated = self.edge_manager.record_failure(
                         failure,
                         situation,
-                        ground_truth_trajectory,
                     )
                     edge = updated.edge
                     selected_edge_id = updated.edge.edge_id

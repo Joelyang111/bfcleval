@@ -398,13 +398,6 @@ class PromptGeneratorTests(unittest.TestCase):
             {"tool_results": [["authorization error"]]},
             False,
             "authorization was not confirmed",
-            {
-                "trajectory_id": "gt_turn_0",
-                "tool_calls": [["authorize(account_id='7')"]],
-                "tool_results": [["authorization confirmed"]],
-                "state_before": {"authorized": False},
-                "state_after": {"authorized": True},
-            },
             source_milestone="account selected",
             target_milestone="account updated",
         )
@@ -432,14 +425,16 @@ class PromptGeneratorTests(unittest.TestCase):
         )
         self.assertIn("failure", client.requests[0][1])
         self.assertIn("authorization was not confirmed", client.requests[0][1])
-        self.assertIn("authorize(account_id='7')", client.requests[0][1])
         self.assertIn("【Trajectory Outcome】\nfailure", client.requests[0][1])
         self.assertIn(
             "The supplied trajectory failed",
             client.requests[0][0],
         )
-        self.assertIn("Ground-Truth Successful Trajectory", client.requests[0][1])
-        self.assertIn("gt_turn_0", client.requests[0][1])
+        self.assertNotIn(
+            "Ground-Truth Successful Trajectory",
+            client.requests[0][1],
+        )
+        self.assertNotIn("ground truth", client.requests[0][0].lower())
         self.assertIn("Locate the Breakpoint", client.requests[0][0])
         self.assertIn("All Tool Summaries", client.requests[1][0])
 

@@ -56,7 +56,7 @@ class FailOnceThenGroundTruthAgent(AgentPolicy):
 
 class CapturingRuleBasedMemoryGenerator(RuleBasedMemoryGenerator):
     def __init__(self) -> None:
-        self.failure_references: list[dict | None] = []
+        self.failure_trajectories: list[dict] = []
         self.merge_contexts: list[list[dict]] = []
 
     def write_trajectory_summary(
@@ -64,18 +64,16 @@ class CapturingRuleBasedMemoryGenerator(RuleBasedMemoryGenerator):
         trajectory,
         trajectory_success,
         failure_reason=None,
-        reference_successful_trajectory=None,
         *,
         source_milestone,
         target_milestone,
     ):
         if not trajectory_success:
-            self.failure_references.append(reference_successful_trajectory)
+            self.failure_trajectories.append(trajectory)
         return super().write_trajectory_summary(
             trajectory,
             trajectory_success,
             failure_reason,
-            reference_successful_trajectory,
             source_milestone=source_milestone,
             target_milestone=target_milestone,
         )
@@ -200,11 +198,15 @@ class BFCLIntegrationTests(unittest.TestCase):
             episode.turns[0].memory_update["trajectory_outcome"],
             "failure",
         )
-        reference = generator.failure_references[0]
-        self.assertEqual(reference["trajectory_id"], "gt_turn_0")
+        self.assertEqual(len(generator.failure_trajectories), 1)
+        writer_validation = generator.failure_trajectories[0][
+            "bfcl_validation"
+        ]
+        self.assertNotIn("details", writer_validation)
+        self.assertNotIn("ground_truth_response", writer_validation)
         self.assertEqual(
             episode.turns[0].memory_update["reference_trajectory_id"],
-            "gt_turn_0",
+            "",
         )
         self.assertEqual(
             sum(
@@ -245,11 +247,6 @@ class BFCLIntegrationTests(unittest.TestCase):
             episode.turns[0].memory_update[
                 "failure_trajectory_ids"
             ],
-        )
-        self.assertEqual(reference["turn_index"], 0)
-        self.assertEqual(
-            reference["tool_calls"],
-            [self.case.answer["ground_truth"][0]],
         )
 
     def test_failed_attempt_updates_edge_and_same_turn_can_recover(

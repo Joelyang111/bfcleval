@@ -46,7 +46,6 @@ class MemoryGenerator(ABC):
         trajectory: dict[str, Any],
         trajectory_success: bool,
         failure_reason: str | None = None,
-        reference_successful_trajectory: dict[str, Any] | None = None,
         *,
         source_milestone: str,
         target_milestone: str,
@@ -238,15 +237,10 @@ class PromptMemoryGenerator(MemoryGenerator):
         trajectory: dict[str, Any],
         trajectory_success: bool,
         failure_reason: str | None = None,
-        reference_successful_trajectory: dict[str, Any] | None = None,
         *,
         source_milestone: str,
         target_milestone: str,
     ) -> dict[str, Any]:
-        if not trajectory_success and not reference_successful_trajectory:
-            raise ValueError(
-                "Failed trajectory updates require a same-turn ground-truth trajectory."
-            )
         payload = {
             "source_milestone": source_milestone,
             "target_milestone": target_milestone,
@@ -255,9 +249,6 @@ class PromptMemoryGenerator(MemoryGenerator):
             ),
             "trajectory": trajectory,
             "failure_reason": failure_reason,
-            "reference_successful_trajectory": (
-                reference_successful_trajectory or {}
-            ),
         }
         return self._complete_and_parse_trajectory(
             trajectory_writer_system_prompt(trajectory_success),
@@ -348,7 +339,6 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
         trajectory: dict[str, Any],
         trajectory_success: bool,
         failure_reason: str | None = None,
-        reference_successful_trajectory: dict[str, Any] | None = None,
         *,
         source_milestone: str,
         target_milestone: str,
