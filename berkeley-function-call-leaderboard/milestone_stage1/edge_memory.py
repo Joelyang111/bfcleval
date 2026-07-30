@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -37,11 +38,12 @@ class EdgeMemoryManager:
         success: SuccessTrajectory,
         situation: SituationSummary,
     ) -> EdgeUpdateResult:
+        trajectory = dataclass_to_dict(success)
         result = self._record_trajectory(
             source=success.source_node,
             target=success.target_node,
             trajectory_id=success.trajectory_id,
-            trajectory=dataclass_to_dict(success),
+            trajectory=_success_trajectory_for_writer(trajectory),
             trajectory_success=True,
             situation=situation,
         )
@@ -632,3 +634,93 @@ def _failure_validation_for_writer(
         for key in allowed_keys
         if validation.get(key) is not None
     }
+
+
+def _success_trajectory_for_writer(
+    trajectory: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a minimal successful-trajectory Writer view.
+
+    The graph retains the original trajectory. This projection intentionally
+    omits raw responses, conversation history, and the generated milestone
+    because each can repeat or summarize a failed function call.
+    """
+
+    evidence = trajectory.get("observation", {})
+    tool_calls, tool_results = _filter_execution_error_calls(
+        evidence.get("tool_calls", []),
+        evidence.get("tool_results", []),
+    )
+    return {
+        "turn_index": evidence.get(
+            "turn_index",
+            trajectory.get("turn_index"),
+        ),
+        "current_query": evidence.get("current_query", []),
+        "state_before": evidence.get("state_before", {}),
+        "state_after": evidence.get("state_after", {}),
+        "tool_calls": tool_calls,
+        "tool_results": tool_results,
+        "available_functions": evidence.get("available_functions", []),
+        "bfcl_validation": _failure_validation_for_writer(
+            trajectory.get("bfcl_validation", {})
+        ),
+    }
+
+
+def _filter_execution_error_calls(
+    tool_calls: list[list[str]],
+    tool_results: list[list[str]],
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Drop only call/result pairs with an explicit execution failure."""
+
+    filtered_calls: list[list[str]] = []
+    filtered_results: list[list[str]] = []
+    for step_index, call_step in enumerate(tool_calls):
+        result_step = (
+            tool_results[step_index]
+            if step_index < len(tool_results)
+            else []
+        )
+        kept_calls: list[str] = []
+        kept_results: list[str] = []
+        for call_index, call in enumerate(call_step):
+            has_result = call_index < len(result_step)
+            result = result_step[call_index] if has_result else None
+            if has_result and _is_execution_error_result(result):
+                continue
+            kept_calls.append(call)
+            if has_result:
+                kept_results.append(result)
+        if kept_calls:
+            filtered_calls.append(kept_calls)
+            filtered_results.append(kept_results)
+    return filtered_calls, filtered_results
+
+
+def _is_execution_error_result(result: Any) -> bool:
+    """Recognize explicit call-level errors without matching business text."""
+
+    if isinstance(result, dict):
+        payload = result
+    else:
+        text = str(result).strip()
+        if text.lower().startswith("error during execution:"):
+            return True
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(payload, dict):
+        return False
+
+    error_value = payload.get("error")
+    if error_value not in (None, "", False, 0, [], {}):
+        return True
+    status = str(payload.get("status", "")).strip().lower()
+    if status in {"error", "failed", "failure"}:
+        return True
+    return any(
+        key in payload and payload[key] is False
+        for key in ("success", "ok")
+    )

@@ -12,11 +12,17 @@ from milestone_stage1.agents import (
 )
 from milestone_stage1.bfcl_adapter import BFCLSession, load_case
 from milestone_stage1.config import ExperimentConfig
+from milestone_stage1.edge_memory import EdgeMemoryManager
 from milestone_stage1.embedding import HashingEmbedder
 from milestone_stage1.episode_runner import EpisodeRunner
 from milestone_stage1.graph_store import GraphStore
 from milestone_stage1.gt_builder import GroundTruthGraphBuilder
 from milestone_stage1.memory_generator import RuleBasedMemoryGenerator
+from milestone_stage1.schemas import (
+    SituationSummary,
+    SuccessTrajectory,
+    TurnObservation,
+)
 from milestone_stage1.utils import redact
 
 
@@ -56,6 +62,7 @@ class FailOnceThenGroundTruthAgent(AgentPolicy):
 
 class CapturingRuleBasedMemoryGenerator(RuleBasedMemoryGenerator):
     def __init__(self) -> None:
+        self.success_trajectories: list[dict] = []
         self.failure_trajectories: list[dict] = []
         self.merge_contexts: list[list[dict]] = []
 
@@ -68,7 +75,9 @@ class CapturingRuleBasedMemoryGenerator(RuleBasedMemoryGenerator):
         source_milestone,
         target_milestone,
     ):
-        if not trajectory_success:
+        if trajectory_success:
+            self.success_trajectories.append(trajectory)
+        else:
             self.failure_trajectories.append(trajectory)
         return super().write_trajectory_summary(
             trajectory,
@@ -199,9 +208,17 @@ class BFCLIntegrationTests(unittest.TestCase):
             "failure",
         )
         self.assertEqual(len(generator.failure_trajectories), 1)
-        writer_validation = generator.failure_trajectories[0][
+        writer_failure = generator.failure_trajectories[0]
+        writer_validation = writer_failure[
             "bfcl_validation"
         ]
+        self.assertIn("raw_responses", writer_failure)
+        self.assertIn("milestone_text", writer_failure)
+        self.assertIn("match_result", writer_failure)
+        self.assertIn("match_scores", writer_failure)
+        self.assertIn("attempt_index", writer_failure)
+        self.assertIn("query_steps", writer_failure)
+        self.assertIn("step_limit_reached", writer_failure)
         self.assertNotIn("details", writer_validation)
         self.assertNotIn("ground_truth_response", writer_validation)
         self.assertEqual(
@@ -285,6 +302,100 @@ class BFCLIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(value["password"], "[REDACTED]")
         self.assertEqual(value["nested"]["token"], "[REDACTED]")
+
+    def test_writer_filters_base42_like_cd_but_graph_keeps_original_call(
+        self,
+    ) -> None:
+        config = ExperimentConfig(
+            case_id="base42-like",
+            episodes=1,
+            mode="full",
+        )
+        graph = GraphStore.create(
+            config.case_id,
+            HashingEmbedder(config.embedding.dimensions),
+            config.thresholds,
+        )
+        graph.add_node("m0", "Initial environment.")
+        graph.add_node(
+            "m1",
+            "Notes2023.txt exists in Lectures.",
+        )
+        generator = CapturingRuleBasedMemoryGenerator()
+        manager = EdgeMemoryManager(graph, generator)
+        success = SuccessTrajectory(
+            trajectory_id="episode_0_turn_0",
+            episode_index=0,
+            turn_index=0,
+            source_node="m0",
+            target_node="m1",
+            observation=TurnObservation(
+                turn_index=0,
+                current_query=[{
+                    "role": "user",
+                    "content": (
+                        "Create Notes2023.txt in the Lectures folder."
+                    ),
+                }],
+                previous_milestones=[],
+                state_before={"cwd": "/"},
+                state_after={"files": ["Notes2023.txt"]},
+                tool_calls=[[
+                    "cd(folder='Lectures')",
+                    "touch(file_name='Notes2023.txt')",
+                ]],
+                tool_results=[[
+                    (
+                        '{"error": "cd: Lectures: '
+                        'No such file or directory"}'
+                    ),
+                    "None",
+                ]],
+                available_functions=["cd", "touch"],
+                conversation_history=[{
+                    "role": "assistant",
+                    "tool_calls": [["cd(folder='Lectures')"]],
+                }],
+            ),
+            milestone_text=(
+                "Generated from the unfiltered trajectory and may be wrong."
+            ),
+            match_score=1.0,
+            match_margin=1.0,
+            bfcl_validation={"valid": True},
+        )
+
+        manager.record_success(
+            success,
+            SituationSummary(
+                user_goal="Create Notes2023.txt in Lectures.",
+                current_stage="initial",
+                pending_objective="Create the requested file.",
+                available_tools=["cd", "touch"],
+            ),
+        )
+
+        writer_trajectory = generator.success_trajectories[0]
+        self.assertEqual(
+            writer_trajectory["tool_calls"],
+            [["touch(file_name='Notes2023.txt')"]],
+        )
+        self.assertEqual(writer_trajectory["tool_results"], [["None"]])
+        self.assertNotIn("raw_responses", writer_trajectory)
+        self.assertNotIn("conversation_history", writer_trajectory)
+        self.assertNotIn("milestone_text", writer_trajectory)
+
+        stored = graph.data.successful_trajectories[
+            "episode_0_turn_0"
+        ]
+        self.assertEqual(
+            stored.observation.tool_calls[0][0],
+            "cd(folder='Lectures')",
+        )
+        self.assertIn(
+            '"error"',
+            stored.observation.tool_results[0][0],
+        )
 
     def test_missing_function_case_builds_and_executes_self_loop(self) -> None:
         case = load_case(
