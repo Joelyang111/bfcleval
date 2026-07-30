@@ -423,7 +423,10 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
             )
             not in existing_rules
         ]
-        existing_checklist = set(existing_summary.checklist)
+        existing_checklist = {
+            str(item["content"])
+            for item in existing_summary.checklist
+        }
         checklist_operations = [
             {
                 "operation": "ADD",

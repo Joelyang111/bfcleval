@@ -155,6 +155,17 @@ class BFCLIntegrationTests(unittest.TestCase):
                 for turn in episode.turns
             )
         )
+        self.assertTrue(
+            all(
+                item["score"] == 2.5
+                for edge in graph.data.edges.values()
+                for item in (
+                    edge.tool_summary.key_insights
+                    + edge.tool_summary.rules
+                    + edge.tool_summary.checklist
+                )
+            )
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             graph_path = Path(temp_dir) / "graph.json"

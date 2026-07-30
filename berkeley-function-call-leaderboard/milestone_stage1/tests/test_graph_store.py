@@ -7,6 +7,7 @@ from milestone_stage1.edge_memory import (
     EdgeMemoryManager,
     apply_tool_summary_update,
     deduplicate_tool_summary,
+    score_tool_summary,
 )
 from milestone_stage1.embedding import Embedder
 from milestone_stage1.graph_store import GraphStore
@@ -187,9 +188,23 @@ class GraphStoreTests(unittest.TestCase):
                 "episode_index": 1,
             }
         )
-        second = manager.record_success(success_a2, situation_a)
+        second = manager.record_success(
+            success_a2,
+            situation_a,
+            summary_was_injected=True,
+        )
         self.assertEqual(second.graph_operation, "UPDATE_EDGE")
         self.assertEqual(len(self.graph.data.edges), 1)
+        self.assertEqual(
+            second.edge.versions[-1].merge_update["score_update"]["outcome"],
+            "correct_to_correct",
+        )
+        self.assertTrue(
+            all(
+                item["score"] == 2.5
+                for item in second.edge.tool_summary.key_insights
+            )
+        )
 
         success_b = SuccessTrajectory(
             **{
@@ -343,8 +358,19 @@ class GraphStoreTests(unittest.TestCase):
         self.assertEqual(updated.rules[1]["id"], 2)
         self.assertEqual(
             updated.checklist,
-            ["identity verified", "authorization confirmed"],
+            [
+                {"id": 1, "content": "identity verified", "score": 2.0},
+                {
+                    "id": 3,
+                    "content": "authorization confirmed",
+                    "score": 2.0,
+                },
+            ],
         )
+        self.assertTrue(
+            all(item["score"] == 2.0 for item in updated.key_insights)
+        )
+        self.assertTrue(all(item["score"] == 2.0 for item in updated.rules))
 
     def test_tool_summary_semantic_deduplication(self) -> None:
         summary = ToolSummary(
@@ -401,17 +427,17 @@ class GraphStoreTests(unittest.TestCase):
         )
         self.assertEqual(
             [item["id"] for item in deduplicated.rules],
-            [2, 3],
+            [1, 3],
         )
         self.assertEqual(
-            deduplicated.checklist,
-            ["account identity confirmed", "authorization confirmed"],
+            [item["id"] for item in deduplicated.checklist],
+            [1, 3],
         )
         self.assertEqual(report["removed_count"], 3)
         self.assertEqual(report["insights"][0]["kept_id"], 1)
-        self.assertEqual(report["rules"][0]["kept_id"], 2)
+        self.assertEqual(report["rules"][0]["kept_id"], 1)
 
-    def test_rule_dedup_keeps_more_complete_newer_rule(self) -> None:
+    def test_rule_dedup_keeps_smaller_id_and_its_score(self) -> None:
         class SameEmbedder(Embedder):
             provider_name = "test"
             model_name = "same-v1"
@@ -426,6 +452,7 @@ class GraphStoreTests(unittest.TestCase):
                     "condition": "When archiving a file.",
                     "action": "Archive and rename it.",
                     "reason": "The target requires an archived copy.",
+                    "score": 1.5,
                 },
                 {
                     "id": 2,
@@ -440,6 +467,7 @@ class GraphStoreTests(unittest.TestCase):
                         "destination='summary_2024.txt')."
                     ),
                     "reason": "The copy must exist in the target directory.",
+                    "score": 9.0,
                 },
             ]
         )
@@ -450,9 +478,109 @@ class GraphStoreTests(unittest.TestCase):
             ThresholdConfig(),
         )
 
-        self.assertEqual([item["id"] for item in deduplicated.rules], [2])
-        self.assertEqual(report["rules"][0]["removed_id"], 1)
-        self.assertEqual(report["rules"][0]["kept_id"], 2)
+        self.assertEqual([item["id"] for item in deduplicated.rules], [1])
+        self.assertEqual(deduplicated.rules[0]["score"], 1.5)
+        self.assertEqual(report["rules"][0]["removed_id"], 2)
+        self.assertEqual(report["rules"][0]["kept_id"], 1)
+
+    def test_summary_scores_follow_outcome_transitions(self) -> None:
+        prior = ToolSummary(
+            key_insights=[
+                {"id": 1, "content": "existing insight", "score": 2.0}
+            ],
+            rules=[
+                {
+                    "id": 1,
+                    "condition": "When checking state.",
+                    "action": "Inspect the state.",
+                    "reason": "The result must be verified.",
+                    "score": 2.0,
+                }
+            ],
+            checklist=[
+                {"id": 1, "content": "state confirmed", "score": 2.0}
+            ],
+        )
+        update = {
+            "target_edge_id": "e_m0_m1_0",
+            "insight_operations": [
+                {"operation": "ADD", "content": "new insight"}
+            ],
+            "rule_operations": [],
+            "checklist_operations": [
+                {"operation": "ADD", "content": "new checklist item"}
+            ],
+        }
+        generated = apply_tool_summary_update(prior, update)
+        self.assertEqual(generated.key_insights[1]["score"], 2.0)
+        self.assertEqual(generated.checklist[1]["score"], 2.0)
+
+        correct_to_wrong, report = score_tool_summary(
+            generated,
+            update,
+            prior_summary=prior,
+            previous_trajectory_success=True,
+            current_trajectory_success=False,
+        )
+        self.assertEqual(report["outcome"], "correct_to_wrong")
+        self.assertEqual(
+            [item["score"] for item in correct_to_wrong.key_insights],
+            [1.5, 0.0],
+        )
+        self.assertEqual(
+            [item["score"] for item in correct_to_wrong.checklist],
+            [1.5, 0.0],
+        )
+
+        wrong_to_wrong, _ = score_tool_summary(
+            generated,
+            {**update, "insight_operations": [], "checklist_operations": []},
+            prior_summary=generated,
+            previous_trajectory_success=False,
+            current_trajectory_success=False,
+        )
+        self.assertEqual(
+            [item["score"] for item in wrong_to_wrong.key_insights],
+            [1.5, 1.5],
+        )
+
+        correct_to_correct, _ = score_tool_summary(
+            generated,
+            {**update, "insight_operations": [], "checklist_operations": []},
+            prior_summary=generated,
+            previous_trajectory_success=True,
+            current_trajectory_success=True,
+        )
+        self.assertEqual(
+            [item["score"] for item in correct_to_correct.key_insights],
+            [2.5, 2.5],
+        )
+
+        wrong_to_correct, _ = score_tool_summary(
+            generated,
+            update,
+            prior_summary=prior,
+            previous_trajectory_success=False,
+            current_trajectory_success=True,
+        )
+        self.assertEqual(
+            [item["score"] for item in wrong_to_correct.key_insights],
+            [2.5, 4.0],
+        )
+
+        removed, report = score_tool_summary(
+            ToolSummary(
+                key_insights=[
+                    {"id": 1, "content": "low score", "score": 0.25}
+                ]
+            ),
+            {**update, "insight_operations": [], "checklist_operations": []},
+            prior_summary=ToolSummary(),
+            previous_trajectory_success=False,
+            current_trajectory_success=False,
+        )
+        self.assertEqual(removed.key_insights, [])
+        self.assertEqual(report["removed_items"]["key_insights"], [1])
 
     def test_old_confidence_fields_are_ignored_when_loading(self) -> None:
         summary = ToolSummary.from_dict(
@@ -477,10 +605,13 @@ class GraphStoreTests(unittest.TestCase):
 
         self.assertEqual(
             summary.key_insights,
-            [{"id": 1, "content": "Verify identity."}],
+            [{"id": 1, "content": "Verify identity.", "score": 2.0}],
         )
         self.assertNotIn("confidence", summary.rules[0])
-        self.assertEqual(summary.checklist, ["identity verified"])
+        self.assertEqual(
+            summary.checklist,
+            [{"id": 1, "content": "identity verified", "score": 2.0}],
+        )
 
 
 if __name__ == "__main__":
