@@ -271,7 +271,9 @@ class EpisodeRunner:
                         updated = self.edge_manager.record_success(
                             success,
                             situation,
-                            summary_was_injected=edge is not None,
+                            injected_edge_id=(
+                                edge.edge_id if edge is not None else None
+                            ),
                         )
                         selected_edge_id = updated.edge.edge_id
                         memory_update.update(
@@ -311,7 +313,9 @@ class EpisodeRunner:
                     updated = self.edge_manager.record_failure(
                         failure,
                         situation,
-                        summary_was_injected=edge is not None,
+                        injected_edge_id=(
+                            edge.edge_id if edge is not None else None
+                        ),
                     )
                     edge = updated.edge
                     selected_edge_id = updated.edge.edge_id

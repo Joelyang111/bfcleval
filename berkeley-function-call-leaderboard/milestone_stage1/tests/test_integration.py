@@ -157,7 +157,7 @@ class BFCLIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                item["score"] == 2.5
+                "score" not in item
                 for edge in graph.data.edges.values()
                 for item in (
                     edge.tool_summary.key_insights

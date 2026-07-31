@@ -124,12 +124,6 @@ class ToolSummary:
                     insight_id = next_id
             else:
                 continue
-            if (
-                _summary_item_score(item.get("score", 2)) < 0
-                if isinstance(item, dict)
-                else False
-            ):
-                continue
             while insight_id <= 0 or insight_id in used_ids:
                 insight_id = next_id
                 next_id += 1
@@ -137,9 +131,6 @@ class ToolSummary:
                 {
                     "id": insight_id,
                     "content": content,
-                    "score": _summary_item_score(item.get("score", 2))
-                    if isinstance(item, dict)
-                    else 2.0,
                 }
             )
             used_ids.add(insight_id)
@@ -155,8 +146,6 @@ class ToolSummary:
             reason = str(item.get("reason", "")).strip()
             if not condition or not action or not reason:
                 continue
-            if _summary_item_score(item.get("score", 2)) < 0:
-                continue
             try:
                 rule_id = int(item.get("id", next_rule_id))
             except (TypeError, ValueError):
@@ -170,7 +159,6 @@ class ToolSummary:
                     "condition": condition,
                     "action": action,
                     "reason": reason,
-                    "score": _summary_item_score(item.get("score", 2)),
                 }
             )
             used_rule_ids.add(rule_id)
@@ -182,17 +170,13 @@ class ToolSummary:
             if isinstance(item, str):
                 content = item.strip()
                 checklist_id = next_checklist_id
-                score = 2.0
             elif isinstance(item, dict) and item.get("content"):
                 content = str(item["content"]).strip()
                 try:
                     checklist_id = int(item.get("id", next_checklist_id))
                 except (TypeError, ValueError):
                     checklist_id = next_checklist_id
-                score = _summary_item_score(item.get("score", 2))
             else:
-                continue
-            if score < 0:
                 continue
             while checklist_id <= 0 or checklist_id in used_checklist_ids:
                 checklist_id = next_checklist_id
@@ -202,7 +186,6 @@ class ToolSummary:
                     {
                         "id": checklist_id,
                         "content": content,
-                        "score": score,
                     }
                 )
                 used_checklist_ids.add(checklist_id)
@@ -212,16 +195,6 @@ class ToolSummary:
             rules=rules,
             checklist=checklist,
         )
-
-
-def _summary_item_score(value: Any) -> float:
-    """Normalize a persisted summary-item score."""
-
-    try:
-        score = float(value)
-    except (TypeError, ValueError):
-        score = 2.0
-    return score
 
 
 @dataclass

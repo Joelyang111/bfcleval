@@ -37,7 +37,7 @@ class EdgeMemoryManager:
         success: SuccessTrajectory,
         situation: SituationSummary,
         *,
-        summary_was_injected: bool = False,
+        injected_edge_id: str | None = None,
     ) -> EdgeUpdateResult:
         trajectory = dataclass_to_dict(success)
         result = self._record_trajectory(
@@ -47,7 +47,7 @@ class EdgeMemoryManager:
             trajectory=_success_trajectory_for_writer(trajectory),
             trajectory_success=True,
             situation=situation,
-            summary_was_injected=summary_was_injected,
+            injected_edge_id=injected_edge_id,
         )
         self.graph.add_success(success)
         return result
@@ -57,7 +57,7 @@ class EdgeMemoryManager:
         failure: FailureTrajectory,
         situation: SituationSummary,
         *,
-        summary_was_injected: bool = False,
+        injected_edge_id: str | None = None,
     ) -> EdgeUpdateResult:
         trajectory = dataclass_to_dict(failure)
         trajectory["bfcl_validation"] = _failure_validation_for_writer(
@@ -71,7 +71,7 @@ class EdgeMemoryManager:
             trajectory_success=False,
             failure_reason=_failure_reason(failure),
             situation=situation,
-            summary_was_injected=summary_was_injected,
+            injected_edge_id=injected_edge_id,
         )
         self.graph.add_failure(failure)
         return result
@@ -86,7 +86,7 @@ class EdgeMemoryManager:
         trajectory_success: bool,
         situation: SituationSummary,
         failure_reason: str | None = None,
-        summary_was_injected: bool = False,
+        injected_edge_id: str | None = None,
     ) -> EdgeUpdateResult:
         existing, similarity = self.graph.find_situation_edge(
             source, target, situation
@@ -97,12 +97,23 @@ class EdgeMemoryManager:
             existing is None
             or similarity < self.graph.thresholds.situation_merge
         )
-        prior_summary = ToolSummary() if edge_is_new else existing.tool_summary
-        previous_trajectory_success = (
-            _previous_trajectory_success(existing)
-            if summary_was_injected and not edge_is_new
-            else None
+        rollback_previous_success = (
+            not trajectory_success
+            and not edge_is_new
+            and existing is not None
+            and existing.edge_id == injected_edge_id
+            and _latest_success_is_immediately_before(
+                existing,
+                trajectory,
+                self.graph,
+            )
         )
+        if rollback_previous_success and existing is not None:
+            prior_summary = _summary_before_latest_version(existing)
+        elif edge_is_new:
+            prior_summary = ToolSummary()
+        else:
+            prior_summary = existing.tool_summary
         target_edge_id = (
             self.graph.next_edge_id(source, target)
             if edge_is_new
@@ -120,6 +131,7 @@ class EdgeMemoryManager:
             target_edge_id=target_edge_id,
             source=source,
             target=target,
+            target_summary=prior_summary,
         )
         update = self.generator.merge_tool_summary(
             trajectory_summary=trajectory_summary,
@@ -132,19 +144,13 @@ class EdgeMemoryManager:
             self.graph.embedder,
             self.graph.thresholds,
         )
-        score_update: dict[str, Any] = {}
-        if previous_trajectory_success is not None:
-            summary, score_update = score_tool_summary(
-                summary,
-                update,
-                prior_summary=prior_summary,
-                previous_trajectory_success=previous_trajectory_success,
-                current_trajectory_success=trajectory_success,
-            )
+        rollback = _rollback_report(
+            existing if rollback_previous_success else None
+        )
         update = {
             **update,
             "local_deduplication": deduplication,
-            "score_update": score_update,
+            "rollback": rollback,
         }
         operations = [
             *update["insight_operations"],
@@ -156,6 +162,8 @@ class EdgeMemoryManager:
         }
         if deduplication["removed_count"]:
             operation_names.add("DEDUP")
+        if rollback["applied"]:
+            operation_names.add("ROLLBACK")
         checklist_changed = summary.checklist != prior_summary.checklist
         summary_operation = (
             "+".join(sorted(operation_names))
@@ -163,6 +171,8 @@ class EdgeMemoryManager:
         )
         reason = (
             f"{'successful' if trajectory_success else 'failed'} trajectory; "
+            f"previous successful update "
+            f"{'rolled back' if rollback['applied'] else 'kept'}; "
             f"{len(operations)} item operation(s) applied; "
             f"{deduplication['removed_count']} duplicate(s) removed; "
             f"checklist {'changed' if checklist_changed else 'unchanged'}"
@@ -209,6 +219,7 @@ class EdgeMemoryManager:
         target_edge_id: str,
         source: str,
         target: str,
+        target_summary: ToolSummary,
     ) -> list[dict[str, Any]]:
         summaries = [
             {
@@ -216,7 +227,11 @@ class EdgeMemoryManager:
                 "source_node": edge.source,
                 "target_node": edge.target,
                 "target": edge.edge_id == target_edge_id,
-                "tool_summary": dataclass_to_dict(edge.tool_summary),
+                "tool_summary": dataclass_to_dict(
+                    target_summary
+                    if edge.edge_id == target_edge_id
+                    else edge.tool_summary
+                ),
             }
             for edge in self.graph.data.edges.values()
         ]
@@ -243,10 +258,9 @@ def apply_tool_summary_update(
         {
             "id": int(item["id"]),
             "content": str(item["content"]).strip(),
-            "score": _item_score(item),
         }
         for item in existing_summary.key_insights
-        if str(item.get("content", "")).strip() and _item_score(item) >= 0
+        if str(item.get("content", "")).strip()
     ]
     by_id = {int(item["id"]): item for item in insights}
     next_id = max(by_id, default=0) + 1
@@ -259,7 +273,6 @@ def apply_tool_summary_update(
                 insight = {
                     "id": next_id,
                     "content": content,
-                    "score": 2.0,
                 }
                 insights.append(insight)
                 by_id[next_id] = insight
@@ -267,21 +280,19 @@ def apply_tool_summary_update(
         elif operation in {"REFINE", "EDIT"}:
             insight_id = int(item["insight_id"])
             if insight_id in by_id and content:
-                by_id[insight_id].update({"content": content, "score": 2.0})
+                by_id[insight_id].update({"content": content})
     rules = [
         {
             "id": int(item["id"]),
             "condition": str(item["condition"]).strip(),
             "action": str(item["action"]).strip(),
             "reason": str(item["reason"]).strip(),
-            "score": _item_score(item),
         }
         for item in existing_summary.rules
         if all(
             str(item.get(key, "")).strip()
             for key in ("condition", "action", "reason")
         )
-        and _item_score(item) >= 0
     ]
     rules_by_id = {int(item["id"]): item for item in rules}
     next_rule_id = max(rules_by_id, default=0) + 1
@@ -307,7 +318,6 @@ def apply_tool_summary_update(
                     "condition": condition,
                     "action": action,
                     "reason": reason,
-                    "score": 2.0,
                 }
                 rules.append(rule)
                 rules_by_id[next_rule_id] = rule
@@ -320,7 +330,6 @@ def apply_tool_summary_update(
                         "condition": condition,
                         "action": action,
                         "reason": reason,
-                        "score": 2.0,
                     }
                 )
     checklist: list[dict[str, Any]] = []
@@ -330,14 +339,12 @@ def apply_tool_summary_update(
         if isinstance(raw_item, dict):
             content = str(raw_item.get("content", "")).strip()
             item_id = int(raw_item.get("id", next_checklist_id))
-            score = _item_score(raw_item)
         else:
             content = str(raw_item).strip()
             item_id = next_checklist_id
-            score = 2.0
-        if score < 0 or not content or content in checklist_contents:
+        if not content or content in checklist_contents:
             continue
-        item = {"id": item_id, "content": content, "score": score}
+        item = {"id": item_id, "content": content}
         checklist.append(item)
         checklist_contents.add(content)
         next_checklist_id = max(next_checklist_id, item_id + 1)
@@ -353,7 +360,6 @@ def apply_tool_summary_update(
             item = {
                 "id": next_checklist_id,
                 "content": content,
-                "score": 2.0,
             }
             checklist.append(item)
             checklist_contents.add(content)
@@ -372,166 +378,63 @@ def apply_tool_summary_update(
     )
 
 
-def score_tool_summary(
-    summary: ToolSummary,
-    update: dict[str, Any],
-    *,
-    prior_summary: ToolSummary,
-    previous_trajectory_success: bool,
-    current_trajectory_success: bool,
-) -> tuple[ToolSummary, dict[str, Any]]:
-    """Score the summary used for a transition and remove negative entries."""
-
-    updated_items = _updated_summary_items(summary, update, prior_summary)
-    if previous_trajectory_success and not current_trajectory_success:
-        current_delta, other_delta, outcome = -2.0, -0.5, "correct_to_wrong"
-    elif not previous_trajectory_success and not current_trajectory_success:
-        current_delta, other_delta, outcome = -0.5, -0.5, "wrong_to_wrong"
-    elif previous_trajectory_success and current_trajectory_success:
-        current_delta, other_delta, outcome = 0.5, 0.5, "correct_to_correct"
-    else:
-        current_delta, other_delta, outcome = 2.0, 0.5, "wrong_to_correct"
-
-    removed: dict[str, list[int]] = {
-        "key_insights": [],
-        "rules": [],
-        "checklist": [],
-    }
-
-    def scored_items(
-        kind: str, items: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        scored: list[dict[str, Any]] = []
-        for item in items:
-            value = dict(item)
-            item_id = int(value["id"])
-            delta = (
-                current_delta
-                if (kind, item_id) in updated_items
-                else other_delta
-            )
-            value["score"] = _item_score(value) + delta
-            if value["score"] < 0:
-                removed[kind].append(item_id)
-                continue
-            scored.append(value)
-        return scored
-
-    scored = ToolSummary(
-        key_insights=scored_items("key_insights", summary.key_insights),
-        rules=scored_items("rules", summary.rules),
-        checklist=scored_items("checklist", summary.checklist),
-    )
-    return scored, {
-        "outcome": outcome,
-        "current_item_delta": current_delta,
-        "other_item_delta": other_delta,
-        "updated_items": {
-            kind: sorted(
-                item_id
-                for item_kind, item_id in updated_items
-                if item_kind == kind
-            )
-            for kind in ("key_insights", "rules", "checklist")
-        },
-        "removed_items": removed,
-    }
-
-
-def _updated_summary_items(
-    summary: ToolSummary,
-    update: dict[str, Any],
-    prior_summary: ToolSummary,
-) -> set[tuple[str, int]]:
-    updated: set[tuple[str, int]] = set()
-    for kind, operations, identifier in (
-        ("key_insights", update["insight_operations"], "insight_id"),
-        ("rules", update["rule_operations"], "rule_id"),
-    ):
-        items = getattr(summary, kind)
-        prior_ids = {int(item["id"]) for item in getattr(prior_summary, kind)}
-        for operation in operations:
-            name = str(operation["operation"]).upper()
-            if name in {"REFINE", "EDIT"}:
-                updated.add((kind, int(operation[identifier])))
-            elif name == "ADD":
-                if kind == "key_insights":
-                    matches = [
-                        item for item in items
-                        if item["content"] == str(operation["content"]).strip()
-                    ]
-                else:
-                    matches = [
-                        item for item in items
-                        if (
-                            item["condition"],
-                            item["action"],
-                            item["reason"],
-                        )
-                        == (
-                            str(operation["condition"]).strip(),
-                            str(operation["action"]).strip(),
-                            str(operation["reason"]).strip(),
-                        )
-                    ]
-                matches = [
-                    item for item in matches if int(item["id"]) not in prior_ids
-                ]
-                if matches:
-                    updated.add((kind, int(matches[-1]["id"])))
-    for operation in update["checklist_operations"]:
-        if str(operation["operation"]).upper() != "ADD":
-            continue
-        content = str(operation["content"]).strip()
-        matches = [
-            item for item in summary.checklist if item["content"] == content
-        ]
-        prior_ids = {int(item["id"]) for item in prior_summary.checklist}
-        matches = [
-            item for item in matches if int(item["id"]) not in prior_ids
-        ]
-        if matches:
-            updated.add(("checklist", int(matches[-1]["id"])))
-    return {
-        item for item in updated
-        if any(
-            int(candidate["id"]) == item[1]
-            for candidate in getattr(summary, item[0])
-        )
-    }
-
-
-def _item_score(item: dict[str, Any]) -> float:
-    try:
-        return float(item.get("score", 2))
-    except (TypeError, ValueError):
-        return 2.0
-
-
 def _checklist_item(value: Any, fallback_id: int) -> dict[str, Any]:
     if isinstance(value, dict):
         return {
             "id": int(value.get("id", fallback_id)),
             "content": str(value.get("content", "")).strip(),
-            "score": _item_score(value),
         }
-    return {"id": fallback_id, "content": str(value).strip(), "score": 2.0}
+    return {"id": fallback_id, "content": str(value).strip()}
 
 
-def _previous_trajectory_success(edge: EdgeMemory) -> bool | None:
+def _latest_success_is_immediately_before(
+    edge: EdgeMemory,
+    current_trajectory: dict[str, Any],
+    graph: GraphStore,
+) -> bool:
     if not edge.versions:
-        return None
-    reason = edge.versions[-1].reason
-    if reason.startswith("successful trajectory"):
-        return True
-    if reason.startswith("failed trajectory"):
         return False
     trajectory_id = edge.versions[-1].trajectory_id
-    if trajectory_id in edge.success_trajectory_ids:
-        return True
-    if trajectory_id in edge.failure_trajectory_ids:
+    previous = graph.data.successful_trajectories.get(trajectory_id)
+    if previous is None:
         return False
-    return None
+    try:
+        current_episode = int(current_trajectory["episode_index"])
+        current_turn = int(current_trajectory["turn_index"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (
+        current_episode == previous.episode_index + 1
+        and current_turn == previous.turn_index
+    )
+
+
+def _summary_before_latest_version(edge: EdgeMemory) -> ToolSummary:
+    if len(edge.versions) < 2:
+        return ToolSummary()
+    return ToolSummary.from_dict(
+        dataclass_to_dict(edge.versions[-2].tool_summary)
+    )
+
+
+def _rollback_report(edge: EdgeMemory | None) -> dict[str, Any]:
+    if edge is None or not edge.versions:
+        return {"applied": False}
+    reverted = edge.versions[-1]
+    return {
+        "applied": True,
+        "reverted_version": reverted.version,
+        "reverted_trajectory_id": reverted.trajectory_id,
+        "restored_version": (
+            edge.versions[-2].version
+            if len(edge.versions) >= 2
+            else 0
+        ),
+        "reason": (
+            "The Tool Summary update from the immediately preceding "
+            "successful episode was injected and the same turn failed."
+        ),
+    }
 
 
 def deduplicate_tool_summary(
@@ -556,7 +459,6 @@ def deduplicate_tool_summary(
             {
                 "id": int(value["id"]),
                 "content": str(value["content"]).strip(),
-                "score": _item_score(value),
             }
             for value in summary.key_insights
         ),
@@ -623,7 +525,6 @@ def deduplicate_tool_summary(
                 "condition": str(value["condition"]).strip(),
                 "action": str(value["action"]).strip(),
                 "reason": str(value["reason"]).strip(),
-                "score": _item_score(value),
             }
             for value in summary.rules
         ),

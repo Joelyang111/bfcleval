@@ -5,14 +5,15 @@ import unittest
 from milestone_stage1.config import ThresholdConfig
 from milestone_stage1.edge_memory import (
     EdgeMemoryManager,
+    _latest_success_is_immediately_before,
     apply_tool_summary_update,
     deduplicate_tool_summary,
-    score_tool_summary,
 )
 from milestone_stage1.embedding import Embedder
 from milestone_stage1.graph_store import GraphStore
 from milestone_stage1.memory_generator import RuleBasedMemoryGenerator
 from milestone_stage1.schemas import (
+    FailureTrajectory,
     NO_NEW_MILESTONE,
     SituationSummary,
     SuccessTrajectory,
@@ -191,19 +192,12 @@ class GraphStoreTests(unittest.TestCase):
         second = manager.record_success(
             success_a2,
             situation_a,
-            summary_was_injected=True,
+            injected_edge_id=first.edge.edge_id,
         )
         self.assertEqual(second.graph_operation, "UPDATE_EDGE")
         self.assertEqual(len(self.graph.data.edges), 1)
-        self.assertEqual(
-            second.edge.versions[-1].merge_update["score_update"]["outcome"],
-            "correct_to_correct",
-        )
-        self.assertTrue(
-            all(
-                item["score"] == 2.5
-                for item in second.edge.tool_summary.key_insights
-            )
+        self.assertFalse(
+            second.edge.versions[-1].merge_update["rollback"]["applied"]
         )
 
         success_b = SuccessTrajectory(
@@ -359,18 +353,17 @@ class GraphStoreTests(unittest.TestCase):
         self.assertEqual(
             updated.checklist,
             [
-                {"id": 1, "content": "identity verified", "score": 2.0},
+                {"id": 1, "content": "identity verified"},
                 {
                     "id": 3,
                     "content": "authorization confirmed",
-                    "score": 2.0,
                 },
             ],
         )
         self.assertTrue(
-            all(item["score"] == 2.0 for item in updated.key_insights)
+            all("score" not in item for item in updated.key_insights)
         )
-        self.assertTrue(all(item["score"] == 2.0 for item in updated.rules))
+        self.assertTrue(all("score" not in item for item in updated.rules))
 
     def test_tool_summary_semantic_deduplication(self) -> None:
         summary = ToolSummary(
@@ -437,7 +430,7 @@ class GraphStoreTests(unittest.TestCase):
         self.assertEqual(report["insights"][0]["kept_id"], 1)
         self.assertEqual(report["rules"][0]["kept_id"], 1)
 
-    def test_rule_dedup_keeps_smaller_id_and_its_score(self) -> None:
+    def test_rule_dedup_keeps_smaller_id_without_scores(self) -> None:
         class SameEmbedder(Embedder):
             provider_name = "test"
             model_name = "same-v1"
@@ -479,114 +472,22 @@ class GraphStoreTests(unittest.TestCase):
         )
 
         self.assertEqual([item["id"] for item in deduplicated.rules], [1])
-        self.assertEqual(deduplicated.rules[0]["score"], 1.5)
+        self.assertNotIn("score", deduplicated.rules[0])
         self.assertEqual(report["rules"][0]["removed_id"], 2)
         self.assertEqual(report["rules"][0]["kept_id"], 1)
 
-    def test_summary_scores_follow_outcome_transitions(self) -> None:
-        prior = ToolSummary(
-            key_insights=[
-                {"id": 1, "content": "existing insight", "score": 2.0}
-            ],
-            rules=[
-                {
-                    "id": 1,
-                    "condition": "When checking state.",
-                    "action": "Inspect the state.",
-                    "reason": "The result must be verified.",
-                    "score": 2.0,
-                }
-            ],
-            checklist=[
-                {"id": 1, "content": "state confirmed", "score": 2.0}
-            ],
-        )
-        update = {
-            "target_edge_id": "e_m0_m1_0",
-            "insight_operations": [
-                {"operation": "ADD", "content": "new insight"}
-            ],
-            "rule_operations": [],
-            "checklist_operations": [
-                {"operation": "ADD", "content": "new checklist item"}
-            ],
-        }
-        generated = apply_tool_summary_update(prior, update)
-        self.assertEqual(generated.key_insights[1]["score"], 2.0)
-        self.assertEqual(generated.checklist[1]["score"], 2.0)
-
-        correct_to_wrong, report = score_tool_summary(
-            generated,
-            update,
-            prior_summary=prior,
-            previous_trajectory_success=True,
-            current_trajectory_success=False,
-        )
-        self.assertEqual(report["outcome"], "correct_to_wrong")
-        self.assertEqual(
-            [item["score"] for item in correct_to_wrong.key_insights],
-            [1.5, 0.0],
-        )
-        self.assertEqual(
-            [item["score"] for item in correct_to_wrong.checklist],
-            [1.5, 0.0],
-        )
-
-        wrong_to_wrong, _ = score_tool_summary(
-            generated,
-            {**update, "insight_operations": [], "checklist_operations": []},
-            prior_summary=generated,
-            previous_trajectory_success=False,
-            current_trajectory_success=False,
-        )
-        self.assertEqual(
-            [item["score"] for item in wrong_to_wrong.key_insights],
-            [1.5, 1.5],
-        )
-
-        correct_to_correct, _ = score_tool_summary(
-            generated,
-            {**update, "insight_operations": [], "checklist_operations": []},
-            prior_summary=generated,
-            previous_trajectory_success=True,
-            current_trajectory_success=True,
-        )
-        self.assertEqual(
-            [item["score"] for item in correct_to_correct.key_insights],
-            [2.5, 2.5],
-        )
-
-        wrong_to_correct, _ = score_tool_summary(
-            generated,
-            update,
-            prior_summary=prior,
-            previous_trajectory_success=False,
-            current_trajectory_success=True,
-        )
-        self.assertEqual(
-            [item["score"] for item in wrong_to_correct.key_insights],
-            [2.5, 4.0],
-        )
-
-        removed, report = score_tool_summary(
-            ToolSummary(
-                key_insights=[
-                    {"id": 1, "content": "low score", "score": 0.25}
-                ]
-            ),
-            {**update, "insight_operations": [], "checklist_operations": []},
-            prior_summary=ToolSummary(),
-            previous_trajectory_success=False,
-            current_trajectory_success=False,
-        )
-        self.assertEqual(removed.key_insights, [])
-        self.assertEqual(report["removed_items"]["key_insights"], [1])
-
-    def test_old_confidence_fields_are_ignored_when_loading(self) -> None:
+    def test_old_confidence_and_score_fields_are_ignored_when_loading(
+        self,
+    ) -> None:
         summary = ToolSummary.from_dict(
             {
                 "key_insights": [
-                    {"id": 1, "content": "Verify identity.", "confidence": 0.9}
+                    {
+                        "id": 1,
+                        "content": "Verify identity.",
+                        "confidence": 0.9,
+                        "score": -10,
+                    }
                 ],
                 "rules": [
                     {
@@ -595,22 +496,200 @@ class GraphStoreTests(unittest.TestCase):
                         "action": "Verify the target.",
                         "reason": "Identity matters.",
                         "confidence": 0.8,
+                        "score": 3.5,
                     }
                 ],
                 "checklist": [
-                    {"content": "identity verified", "confidence": 0.7}
+                    {
+                        "content": "identity verified",
+                        "confidence": 0.7,
+                        "score": 0,
+                    }
                 ],
             }
         )
 
         self.assertEqual(
             summary.key_insights,
-            [{"id": 1, "content": "Verify identity.", "score": 2.0}],
+            [{"id": 1, "content": "Verify identity."}],
         )
         self.assertNotIn("confidence", summary.rules[0])
+        self.assertNotIn("score", summary.rules[0])
         self.assertEqual(
             summary.checklist,
-            [{"id": 1, "content": "identity verified", "score": 2.0}],
+            [{"id": 1, "content": "identity verified"}],
+        )
+
+    def test_failure_rolls_back_all_changes_from_latest_success(
+        self,
+    ) -> None:
+        class SequencedGenerator(RuleBasedMemoryGenerator):
+            def __init__(self) -> None:
+                self.markers = iter(("base", "latest_success", "failure"))
+                self.target_summaries: list[dict] = []
+
+            def write_trajectory_summary(
+                self,
+                trajectory,
+                trajectory_success,
+                failure_reason=None,
+                *,
+                source_milestone,
+                target_milestone,
+            ):
+                marker = next(self.markers)
+                return {
+                    "analysis": marker,
+                    "insights": [f"{marker} insight"],
+                    "rules": [
+                        {
+                            "condition": f"{marker} condition",
+                            "action": f"{marker} action",
+                            "reason": f"{marker} reason",
+                        }
+                    ],
+                    "checklist": [f"{marker} checklist"],
+                }
+
+            def merge_tool_summary(
+                self,
+                trajectory_summary,
+                all_tool_summaries,
+                target_edge_id,
+            ):
+                target = next(
+                    item for item in all_tool_summaries if item["target"]
+                )
+                self.target_summaries.append(target["tool_summary"])
+                rule = trajectory_summary["rules"][0]
+                return {
+                    "target_edge_id": target_edge_id,
+                    "insight_operations": [
+                        {
+                            "operation": "ADD",
+                            "content": trajectory_summary["insights"][0],
+                        }
+                    ],
+                    "rule_operations": [
+                        {
+                            "operation": "ADD",
+                            "condition": rule["condition"],
+                            "action": rule["action"],
+                            "reason": rule["reason"],
+                        }
+                    ],
+                    "checklist_operations": [
+                        {
+                            "operation": "ADD",
+                            "content": trajectory_summary["checklist"][0],
+                        }
+                    ],
+                }
+
+        thresholds = ThresholdConfig(
+            insight_dedup=1.01,
+            checklist_dedup=1.01,
+            rule_dedup=1.01,
+            rule_action_dedup=1.01,
+        )
+        graph = GraphStore.create("rollback", self.embedder, thresholds)
+        graph.add_node("m0", "m0-text")
+        graph.add_node("m1", "m1-text")
+        generator = SequencedGenerator()
+        manager = EdgeMemoryManager(graph, generator)
+        situation = SituationSummary(user_goal="alpha")
+
+        base = SuccessTrajectory(
+            trajectory_id="base",
+            episode_index=0,
+            turn_index=0,
+            source_node="m0",
+            target_node="m1",
+            observation=observation(),
+            milestone_text="m1-text",
+            match_score=1.0,
+            match_margin=1.0,
+            bfcl_validation={"valid": True},
+        )
+        first = manager.record_success(base, situation)
+        edge_id = first.edge.edge_id
+        latest = SuccessTrajectory(
+            **{
+                **base.__dict__,
+                "trajectory_id": "latest_success",
+                "episode_index": 1,
+            }
+        )
+        manager.record_success(
+            latest,
+            situation,
+            injected_edge_id=edge_id,
+        )
+        self.assertTrue(
+            _latest_success_is_immediately_before(
+                first.edge,
+                {"episode_index": 2, "turn_index": 0},
+                graph,
+            )
+        )
+        self.assertFalse(
+            _latest_success_is_immediately_before(
+                first.edge,
+                {"episode_index": 3, "turn_index": 0},
+                graph,
+            )
+        )
+        failure = FailureTrajectory(
+            trajectory_id="following_failure",
+            episode_index=2,
+            turn_index=0,
+            source_node="m0",
+            target_node="m1",
+            current_query=observation().current_query,
+            tool_calls=[["do_work()"]],
+            tool_results=[["failed"]],
+            raw_responses=[],
+            milestone_text=NO_NEW_MILESTONE,
+            match_result="SITUATION_EDGE_SELECTED",
+            match_scores={edge_id: 1.0},
+            bfcl_validation={
+                "valid": False,
+                "error_message": "turn failed",
+            },
+        )
+        result = manager.record_failure(
+            failure,
+            situation,
+            injected_edge_id=edge_id,
+        )
+
+        summary = result.edge.tool_summary
+        self.assertEqual(
+            [item["content"] for item in summary.key_insights],
+            ["base insight", "failure insight"],
+        )
+        self.assertEqual(
+            [item["action"] for item in summary.rules],
+            ["base action", "failure action"],
+        )
+        self.assertEqual(
+            [item["content"] for item in summary.checklist],
+            ["base checklist", "failure checklist"],
+        )
+        self.assertNotIn(
+            "latest_success",
+            str(summary),
+        )
+        rollback = result.edge.versions[-1].merge_update["rollback"]
+        self.assertTrue(rollback["applied"])
+        self.assertEqual(
+            rollback["reverted_trajectory_id"],
+            "latest_success",
+        )
+        self.assertIn("ROLLBACK", result.summary_operation)
+        self.assertNotIn(
+            "latest_success",
+            str(generator.target_summaries[-1]),
         )
 
 
