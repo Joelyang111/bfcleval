@@ -158,12 +158,15 @@ def _run_name_parts(name: str) -> tuple[str, str] | None:
 
 def _load_structured_run(result_dir: Path) -> RunData | None:
     config = _read_json(result_dir / "config.json")
-    if not config:
+    summary_path = result_dir / "summary.json"
+    # A crashed run has config/traces but no completed report.  Excluding it
+    # prevents an incomplete later retry from hiding an earlier successful one.
+    if not config or not summary_path.exists():
         return None
     return RunData(
         result_dir=result_dir,
         config=config,
-        summary=_read_json(result_dir / "summary.json"),
+        summary=_read_json(summary_path),
         episodes=_read_jsonl(result_dir / "episode_traces.jsonl"),
         graph=_read_json(result_dir / "graph.json"),
         failures=_read_jsonl(result_dir / "failure_trajectories.jsonl"),

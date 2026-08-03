@@ -146,50 +146,60 @@ class PromptMemoryGenerator(MemoryGenerator):
         ) from last_error
 
     def extract_milestone(self, observation: TurnObservation) -> str:
-        response = self.client.complete(
-            MILESTONE_SYSTEM_PROMPT,
-            milestone_user_prompt(_observation_payload(observation)),
-        )
-        text = response.strip()
-        if not text:
-            raise ValueError("Milestone extractor returned empty output.")
-        if text == NO_NEW_MILESTONE:
-            return text
-        parsed = parse_json_object(text)
-        required = (
-            "stage",
-            "progress",
-            "current_state",
-        )
-        if set(parsed) != set(required):
-            raise ValueError(
-                "Milestone output must contain exactly: "
-                + ", ".join(required)
-            )
-        stage = re.sub(
-            r"[^a-z0-9]+",
-            "_",
-            str(parsed["stage"]).strip().lower(),
-        ).strip("_")
-        if not stage:
-            raise ValueError("Milestone field stage must not be empty.")
-        normalized: dict[str, Any] = {"stage": stage}
-        for key in required[1:]:
-            value = parsed[key]
-            if not isinstance(value, list):
-                raise ValueError(f"Milestone field {key} must be a list.")
-            normalized[key] = sorted(
-                {
-                    str(item).strip()
-                    for item in value
-                    if str(item).strip()
-                }
-            )
-        return json.dumps(
-            normalized,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        prompt = milestone_user_prompt(_observation_payload(observation))
+        attempts = max(1, int(getattr(self.client, "max_retries", 3)))
+        correction = ""
+        last_error: ValueError | None = None
+        for attempt in range(attempts):
+            response = self.client.complete(MILESTONE_SYSTEM_PROMPT, prompt + correction)
+            text = response.strip()
+            try:
+                if not text:
+                    raise ValueError("Milestone extractor returned empty output.")
+                if text == NO_NEW_MILESTONE:
+                    return text
+                parsed = parse_json_object(text)
+                required = ("stage", "progress", "current_state")
+                if set(parsed) != set(required):
+                    raise ValueError(
+                        "Milestone output must contain exactly: "
+                        + ", ".join(required)
+                    )
+                stage = re.sub(
+                    r"[^a-z0-9]+", "_", str(parsed["stage"]).strip().lower()
+                ).strip("_")
+                if not stage:
+                    raise ValueError("Milestone field stage must not be empty.")
+                normalized: dict[str, Any] = {"stage": stage}
+                for key in required[1:]:
+                    value = parsed[key]
+                    if not isinstance(value, list):
+                        raise ValueError(
+                            f"Milestone field {key} must be a list."
+                        )
+                    normalized[key] = sorted(
+                        {
+                            str(item).strip()
+                            for item in value
+                            if str(item).strip()
+                        }
+                    )
+                return json.dumps(
+                    normalized, ensure_ascii=False, separators=(",", ":")
+                )
+            except ValueError as exc:
+                last_error = exc
+                if attempt + 1 >= attempts:
+                    break
+                correction = (
+                    "\n\nYour previous response failed validation with this error: "
+                    f"{exc}\nReturn only NO_NEW_MILESTONE or one valid JSON object "
+                    "with exactly stage, progress, and current_state."
+                )
+        raise ValueError(
+            "Milestone extractor returned invalid output after "
+            f"{attempts} attempts: {last_error}"
+        ) from last_error
 
     def summarize_situation(
         self,

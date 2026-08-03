@@ -16,6 +16,9 @@ Return JSON only with exactly these keys:
 - current_state: the resulting environment state after execution, derived only from the environment state after execution.
 
 Use a stable stage name such as file_located, directory_created, content_verified, or partial_progress. Use short, self-contained facts. Preserve exact names, paths, identifiers, and values. Include only confirmed facts. Do not include future work, reasoning, tool names, or execution details. Do not repeat the same fact across fields unless needed to make current_state self-contained.
+Before responding, verify that the complete response is valid JSON. Escape every
+double quote, backslash, and line break that appears inside a JSON string. Do
+not emit unescaped tool-call syntax, code, or multiline text in a string.
 If this turn adds no confirmed progress and causes no relevant state change, output exactly NO_NEW_MILESTONE."""
 
 
@@ -104,7 +107,27 @@ Rules may mention a specific operation, argument constraint, ordering dependency
 - Observable conditions that must be confirmed before treating the target milestone as achieved.
 - Checklist items describe verified outcomes, not actions.
 
-Do not infer facts from an attempted call alone. Support every candidate with tool results, validation evidence, or observable state changes.
+ Remember that Quality > Quantity.Remember that Quality > Quantity.
+ The strict grounding rules you must follow:
+  1. **EVIDENCE-BASED ONLY**: Every memory must address a specific error, policy violation, or success pattern actually observed in the logs.
+  2. **NO HALLUCINATIONS**: Do NOT mention procedures (e.g., "transfer to human", "check specific ID")unless they are explicitly mentioned in the Policy or attempted in the logs.
+  3. **NO GENERIC PLATITUDES**: Ban generic advice like "Be polite", "Understand user intent", "Read carefully". Focus on LOGIC and RULES.
+  
+Strict candidate-selection gates: emit an item only if it simultaneously:
+1. is directly supported by observable trajectory evidence (a tool result,
+validation result, or state change); do not infer facts from an attempted call
+alone;
+2. states a concrete pattern, constraint, causal logic, or verified fact;
+3. would materially change a future agent's decision, action, or completion
+check in a similar situation; and
+4. is not duplicative of another candidate in this trajectory. When one
+candidate subsumes another, emit only the denser item.
+
+When uncertain, omit the item. Empty arrays are preferred to unsupported,
+generic, trajectory-narrating, or low-utility content. Do not mention
+procedures unless they are explicitly supported by the trajectory. Ban generic
+platitudes such as "Be polite", "Understand user intent", or "Read carefully".
+Quality is more important than quantity.
 
 Return JSON only with exactly this structure:
 {
@@ -205,6 +228,19 @@ A Tool Summary has three blocks:
 - key_insights: high-level reusable decision principles;
 - rules: conditioned operational guidance with condition, action, and reason;
 - checklist: observable conditions required before the edge transition is complete.
+
+Strict selection criteria: all gates are mandatory for adoption. An ADD,
+REFINE, EDIT, or checklist ADD is allowed only if the resulting item
+simultaneously:
+1. is grounded in evidence contained in the candidate trajectory summary;
+2. is concrete operational guidance or a concrete verified completion fact;
+3. would materially change how an agent handles a similar future task; and
+4. is non-redundant. If it overlaps with a target or non-target summary,
+retain or REFINE only the single item with the highest information density.
+
+If any gate fails, emit NO OPERATION. Prefer NO OPERATION over a weak
+addition. Never preserve both an Insight and a Rule that express the same
+guidance.
 
 For each candidate Insight or Rule, choose one outcome:
 
