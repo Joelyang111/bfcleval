@@ -139,6 +139,25 @@ class EdgeMemoryManager:
             target_edge_id=target_edge_id,
         )
         summary = apply_tool_summary_update(prior_summary, update)
+        changed_items = changed_tool_summary_items(
+            prior_summary,
+            summary,
+            update,
+        )
+        verification_update = _empty_tool_summary_update(target_edge_id)
+        if any(changed_items.values()):
+            verification_update = self.generator.verify_tool_summary(
+                trajectory_summary=trajectory_summary,
+                all_tool_summaries=self._all_tool_summaries(
+                    target_edge_id=target_edge_id,
+                    source=source,
+                    target=target,
+                    target_summary=summary,
+                ),
+                target_edge_id=target_edge_id,
+                changed_items=changed_items,
+            )
+            summary = apply_tool_summary_update(summary, verification_update)
         summary, deduplication = deduplicate_tool_summary(
             summary,
             self.graph.embedder,
@@ -149,6 +168,8 @@ class EdgeMemoryManager:
         )
         update = {
             **update,
+            "changed_items": changed_items,
+            "verification_update": verification_update,
             "local_deduplication": deduplication,
             "rollback": rollback,
         }
@@ -156,6 +177,9 @@ class EdgeMemoryManager:
             *update["insight_operations"],
             *update["rule_operations"],
             *update["checklist_operations"],
+            *verification_update["insight_operations"],
+            *verification_update["rule_operations"],
+            *verification_update["checklist_operations"],
         ]
         operation_names = {
             str(item["operation"]).upper() for item in operations
@@ -174,6 +198,7 @@ class EdgeMemoryManager:
             f"previous successful update "
             f"{'rolled back' if rollback['applied'] else 'kept'}; "
             f"{len(operations)} item operation(s) applied; "
+            f"{_operation_count(verification_update)} changed item(s) deleted by verification; "
             f"{deduplication['removed_count']} duplicate(s) removed; "
             f"checklist {'changed' if checklist_changed else 'unchanged'}"
         )
@@ -242,7 +267,7 @@ class EdgeMemoryManager:
                     "source_node": source,
                     "target_node": target,
                     "target": True,
-                    "tool_summary": dataclass_to_dict(ToolSummary()),
+                    "tool_summary": dataclass_to_dict(target_summary),
                 }
             )
         return summaries
@@ -267,8 +292,8 @@ def apply_tool_summary_update(
     for raw_item in update["insight_operations"]:
         item = dict(raw_item)
         operation = str(item["operation"]).upper()
-        content = str(item["content"]).strip()
         if operation == "ADD":
+            content = str(item["content"]).strip()
             if content and all(old["content"] != content for old in insights):
                 insight = {
                     "id": next_id,
@@ -278,9 +303,15 @@ def apply_tool_summary_update(
                 by_id[next_id] = insight
                 next_id += 1
         elif operation in {"REFINE", "EDIT"}:
+            content = str(item["content"]).strip()
             insight_id = int(item["insight_id"])
             if insight_id in by_id and content:
                 by_id[insight_id].update({"content": content})
+        elif operation == "DELETE":
+            insight_id = int(item["insight_id"])
+            if insight_id in by_id:
+                insight = by_id.pop(insight_id)
+                insights.remove(insight)
     rules = [
         {
             "id": int(item["id"]),
@@ -299,10 +330,10 @@ def apply_tool_summary_update(
     for raw_item in update["rule_operations"]:
         item = dict(raw_item)
         operation = str(item["operation"]).upper()
-        condition = str(item["condition"]).strip()
-        action = str(item["action"]).strip()
-        reason = str(item["reason"]).strip()
         if operation == "ADD":
+            condition = str(item["condition"]).strip()
+            action = str(item["action"]).strip()
+            reason = str(item["reason"]).strip()
             signature = (condition, action, reason)
             if all(
                 (
@@ -323,6 +354,9 @@ def apply_tool_summary_update(
                 rules_by_id[next_rule_id] = rule
                 next_rule_id += 1
         elif operation in {"REFINE", "EDIT"}:
+            condition = str(item["condition"]).strip()
+            action = str(item["action"]).strip()
+            reason = str(item["reason"]).strip()
             rule_id = int(item["rule_id"])
             if rule_id in rules_by_id and condition and action and reason:
                 rules_by_id[rule_id].update(
@@ -332,6 +366,11 @@ def apply_tool_summary_update(
                         "reason": reason,
                     }
                 )
+        elif operation == "DELETE":
+            rule_id = int(item["rule_id"])
+            if rule_id in rules_by_id:
+                rule = rules_by_id.pop(rule_id)
+                rules.remove(rule)
     checklist: list[dict[str, Any]] = []
     checklist_contents: set[str] = set()
     next_checklist_id = 1
@@ -351,30 +390,149 @@ def apply_tool_summary_update(
     for raw_item in update["checklist_operations"]:
         item = dict(raw_item)
         operation = str(item["operation"]).upper()
-        content = str(item["content"]).strip()
-        if (
-            operation == "ADD"
-            and content
-            and content not in checklist_contents
-        ):
-            item = {
-                "id": next_checklist_id,
-                "content": content,
-            }
-            checklist.append(item)
-            checklist_contents.add(content)
-            next_checklist_id += 1
-        elif operation == "REMOVE" and content:
+        if operation == "ADD":
+            content = str(item["content"]).strip()
+            if content and content not in checklist_contents:
+                item = {
+                    "id": next_checklist_id,
+                    "content": content,
+                }
+                checklist.append(item)
+                checklist_contents.add(content)
+                next_checklist_id += 1
+        elif operation == "REMOVE":
+            content = str(item["content"]).strip()
+            if not content:
+                continue
             checklist = [
                 existing
                 for existing in checklist
                 if existing["content"] != content
             ]
             checklist_contents.discard(content)
+        elif operation == "DELETE":
+            checklist_id = int(item["checklist_id"])
+            removed_contents = {
+                existing["content"]
+                for existing in checklist
+                if int(existing["id"]) == checklist_id
+            }
+            checklist = [
+                existing
+                for existing in checklist
+                if int(existing["id"]) != checklist_id
+            ]
+            checklist_contents.difference_update(removed_contents)
     return ToolSummary(
         key_insights=insights,
         rules=rules,
         checklist=checklist,
+    )
+
+
+def _empty_tool_summary_update(target_edge_id: str) -> dict[str, Any]:
+    return {
+        "target_edge_id": target_edge_id,
+        "insight_operations": [],
+        "rule_operations": [],
+        "checklist_operations": [],
+    }
+
+
+def _operation_count(update: dict[str, Any]) -> int:
+    return sum(
+        len(update[key])
+        for key in (
+            "insight_operations",
+            "rule_operations",
+            "checklist_operations",
+        )
+    )
+
+
+def changed_tool_summary_items(
+    before: ToolSummary,
+    after: ToolSummary,
+    update: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Return only items whose contents actually changed after a merge."""
+
+    insight_operations = {
+        int(item["insight_id"]): str(item["operation"])
+        for item in update.get("insight_operations", [])
+        if str(item["operation"]).upper() in {"REFINE", "EDIT"}
+    }
+    rule_operations = {
+        int(item["rule_id"]): str(item["operation"])
+        for item in update.get("rule_operations", [])
+        if str(item["operation"]).upper() in {"REFINE", "EDIT"}
+    }
+    before_insights = {
+        int(item["id"]): str(item["content"])
+        for item in before.key_insights
+    }
+    before_rules = {
+        int(item["id"]): _rule_signature(item)
+        for item in before.rules
+    }
+    before_checklist = {
+        int(item["id"]): str(item["content"])
+        for item in before.checklist
+    }
+    changed_insights = [
+        {
+            "operation": (
+                "ADD" if int(item["id"]) not in before_insights
+                else insight_operations.get(int(item["id"]), "UPDATE")
+            ),
+            "insight_id": int(item["id"]),
+            "content": str(item["content"]),
+        }
+        for item in after.key_insights
+        if (
+            int(item["id"]) not in before_insights
+            or before_insights[int(item["id"])] != str(item["content"])
+        )
+    ]
+    changed_rules = [
+        {
+            "operation": (
+                "ADD" if int(item["id"]) not in before_rules
+                else rule_operations.get(int(item["id"]), "UPDATE")
+            ),
+            "rule_id": int(item["id"]),
+            "condition": str(item["condition"]),
+            "action": str(item["action"]),
+            "reason": str(item["reason"]),
+        }
+        for item in after.rules
+        if (
+            int(item["id"]) not in before_rules
+            or before_rules[int(item["id"])] != _rule_signature(item)
+        )
+    ]
+    changed_checklist = [
+        {
+            "operation": "ADD",
+            "checklist_id": int(item["id"]),
+            "content": str(item["content"]),
+        }
+        for item in after.checklist
+        if (
+            int(item["id"]) not in before_checklist
+            or before_checklist[int(item["id"])] != str(item["content"])
+        )
+    ]
+    return {
+        "insights": changed_insights,
+        "rules": changed_rules,
+        "checklist": changed_checklist,
+    }
+
+
+def _rule_signature(item: dict[str, Any]) -> tuple[str, str, str]:
+    return tuple(
+        str(item[key]) for key in ("condition", "action", "reason")
     )
 
 

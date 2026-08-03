@@ -172,7 +172,7 @@ def _operation_name(value: Any, context: str) -> str:
     operation = _non_empty_string(value, f"{context} operation").upper()
     if operation.replace("_", " ") in {"NO OPERATION", "NONE"}:
         return "NO OPERATION"
-    if operation not in {"ADD", "REFINE", "EDIT"}:
+    if operation not in {"ADD", "REFINE", "EDIT", "DELETE"}:
         raise ValueError(f"Invalid {context} operation: {operation}")
     return operation
 
@@ -247,6 +247,19 @@ def parse_tool_summary_merge_json(text: str) -> dict[str, Any]:
         if operation == "NO OPERATION":
             _require_exact_keys(raw_item, {"operation"}, context)
             continue
+        if operation == "DELETE":
+            _require_exact_keys(
+                raw_item, {"operation", "insight_id"}, context
+            )
+            insight_operations.append(
+                {
+                    "operation": operation,
+                    "insight_id": _operation_id(
+                        raw_item["insight_id"], f"{context} insight_id"
+                    ),
+                }
+            )
+            continue
         required = {"operation", "content"}
         if operation != "ADD":
             required.add("insight_id")
@@ -274,6 +287,19 @@ def parse_tool_summary_merge_json(text: str) -> dict[str, Any]:
         operation = _operation_name(raw_item.get("operation"), context)
         if operation == "NO OPERATION":
             _require_exact_keys(raw_item, {"operation"}, context)
+            continue
+        if operation == "DELETE":
+            _require_exact_keys(
+                raw_item, {"operation", "rule_id"}, context
+            )
+            rule_operations.append(
+                {
+                    "operation": operation,
+                    "rule_id": _operation_id(
+                        raw_item["rule_id"], f"{context} rule_id"
+                    ),
+                }
+            )
             continue
         required = {"operation", "condition", "action", "reason"}
         if operation != "ADD":
@@ -305,6 +331,20 @@ def parse_tool_summary_merge_json(text: str) -> dict[str, Any]:
         operation = _non_empty_string(
             raw_item.get("operation"), f"{context} operation"
         ).upper()
+        if operation == "DELETE":
+            _require_exact_keys(
+                raw_item, {"operation", "checklist_id"}, context
+            )
+            checklist_operations.append(
+                {
+                    "operation": operation,
+                    "checklist_id": _operation_id(
+                        raw_item["checklist_id"],
+                        f"{context} checklist_id",
+                    ),
+                }
+            )
+            continue
         if operation not in {"ADD", "REMOVE"}:
             raise ValueError(
                 f"Invalid {context} operation: {operation}"

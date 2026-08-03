@@ -7,6 +7,7 @@ from milestone_stage1.edge_memory import (
     EdgeMemoryManager,
     _latest_success_is_immediately_before,
     apply_tool_summary_update,
+    changed_tool_summary_items,
     deduplicate_tool_summary,
 )
 from milestone_stage1.embedding import Embedder
@@ -364,6 +365,79 @@ class GraphStoreTests(unittest.TestCase):
             all("score" not in item for item in updated.key_insights)
         )
         self.assertTrue(all("score" not in item for item in updated.rules))
+
+    def test_summary_verification_deletes_only_changed_items(self) -> None:
+        before = ToolSummary.from_dict(
+            {
+                "key_insights": [
+                    {"id": 1, "content": "Keep this existing insight."}
+                ],
+                "rules": [
+                    {
+                        "id": 1,
+                        "condition": "When a record exists.",
+                        "action": "Read it.",
+                        "reason": "It is needed.",
+                    }
+                ],
+                "checklist": [
+                    {"id": 1, "content": "existing check"}
+                ],
+            }
+        )
+        merged = apply_tool_summary_update(
+            before,
+            {
+                "target_edge_id": "e_verify",
+                "insight_operations": [
+                    {
+                        "operation": "REFINE",
+                        "insight_id": 1,
+                        "content": "Weak refined insight.",
+                    },
+                    {"operation": "ADD", "content": "Weak new insight."},
+                ],
+                "rule_operations": [
+                    {
+                        "operation": "ADD",
+                        "condition": "When a record exists.",
+                        "action": "Read its exact fields.",
+                        "reason": "The fields determine the next step.",
+                    }
+                ],
+                "checklist_operations": [
+                    {"operation": "ADD", "content": "weak new check"}
+                ],
+            },
+        )
+        changed = changed_tool_summary_items(before, merged, {})
+        self.assertEqual(
+            [item["insight_id"] for item in changed["insights"]], [1, 2]
+        )
+        self.assertEqual(changed["rules"][0]["rule_id"], 2)
+        self.assertEqual(changed["checklist"][0]["checklist_id"], 2)
+
+        verified = apply_tool_summary_update(
+            merged,
+            {
+                "target_edge_id": "e_verify",
+                "insight_operations": [
+                    {"operation": "DELETE", "insight_id": 2}
+                ],
+                "rule_operations": [
+                    {"operation": "DELETE", "rule_id": 2}
+                ],
+                "checklist_operations": [
+                    {"operation": "DELETE", "checklist_id": 2}
+                ],
+            },
+        )
+
+        self.assertEqual(
+            [item["id"] for item in verified.key_insights], [1]
+        )
+        self.assertEqual([item["id"] for item in verified.rules], [1])
+        self.assertEqual([item["id"] for item in verified.checklist], [1])
 
     def test_tool_summary_semantic_deduplication(self) -> None:
         summary = ToolSummary(

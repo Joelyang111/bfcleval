@@ -51,6 +51,9 @@ class PromptGeneratorTests(unittest.TestCase):
             "not claims that they have already been completed",
             memory,
         )
+        self.assertIn("state-sensitive call", memory)
+        self.assertIn("smallest useful read-only check", memory)
+        self.assertIn("does not require a call on a turn", memory)
 
     def test_trajectory_writer_retries_invalid_json_structure(self) -> None:
         client = QueueClient(
@@ -190,6 +193,70 @@ class PromptGeneratorTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_tool_summary_verifier_retries_non_delete_operation(self) -> None:
+        client = QueueClient(
+            [
+                """{
+                  "target_edge_id": "e_verify",
+                  "insight_operations": [{
+                    "operation": "ADD",
+                    "content": "This is not a verifier operation."
+                  }],
+                  "rule_operations": [],
+                  "checklist_operations": []
+                }""",
+                """{
+                  "target_edge_id": "e_verify",
+                  "insight_operations": [{
+                    "operation": "DELETE",
+                    "insight_id": 2
+                  }],
+                  "rule_operations": [],
+                  "checklist_operations": [{
+                    "operation": "DELETE",
+                    "checklist_id": 3
+                  }]
+                }""",
+            ]
+        )
+        generator = PromptMemoryGenerator(client)  # type: ignore[arg-type]
+
+        update = generator.verify_tool_summary(
+            trajectory_summary={"analysis": "weak evidence"},
+            all_tool_summaries=[
+                {
+                    "edge_id": "e_verify",
+                    "target": True,
+                    "tool_summary": ToolSummary().__dict__,
+                }
+            ],
+            target_edge_id="e_verify",
+            changed_items={
+                "insights": [
+                    {
+                        "operation": "ADD",
+                        "insight_id": 2,
+                        "content": "Weak advice.",
+                    }
+                ],
+                "rules": [],
+                "checklist": [
+                    {
+                        "operation": "ADD",
+                        "checklist_id": 3,
+                        "content": "Weak completion condition.",
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(len(client.requests), 2)
+        self.assertEqual(
+            update["insight_operations"],
+            [{"operation": "DELETE", "insight_id": 2}],
+        )
+        self.assertIn("DELETE operations only", client.requests[1][1])
 
     def test_prompts_parse_all_memory_outputs(self) -> None:
         client = QueueClient(

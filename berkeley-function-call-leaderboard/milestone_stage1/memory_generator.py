@@ -14,6 +14,8 @@ from .prompts import (
     situation_user_prompt,
     tool_summary_merger_system_prompt,
     tool_summary_merger_user_prompt,
+    tool_summary_verifier_system_prompt,
+    tool_summary_verifier_user_prompt,
     trajectory_writer_system_prompt,
     trajectory_writer_user_prompt,
 )
@@ -61,6 +63,16 @@ class MemoryGenerator(ABC):
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    @abstractmethod
+    def verify_tool_summary(
+        self,
+        trajectory_summary: dict[str, Any],
+        all_tool_summaries: list[dict[str, Any]],
+        target_edge_id: str,
+        changed_items: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
 
 class PromptMemoryGenerator(MemoryGenerator):
     def __init__(self, client: OpenAICompatibleChatClient):
@@ -92,8 +104,8 @@ class PromptMemoryGenerator(MemoryGenerator):
                     "It must contain exactly these keys: analysis, insights, "
                     "rules, and checklist. Do not include Markdown or "
                     "explanatory text outside the JSON object.\n"
-                    "Previous invalid response:\n"
-                    f"{raw}"
+                    + "Previous invalid response:\n"
+                    + f"{raw}"
                 )
         raise ValueError(
             "Trajectory writer returned invalid JSON after "
@@ -105,6 +117,9 @@ class PromptMemoryGenerator(MemoryGenerator):
         system_prompt: str,
         user_prompt: str,
         target_edge_id: str,
+        *,
+        delete_only: bool = False,
+        allowed_delete_ids: dict[str, set[int]] | None = None,
     ) -> dict[str, Any]:
         attempts = max(1, int(getattr(self.client, "max_retries", 3)))
         correction = ""
@@ -122,6 +137,39 @@ class PromptMemoryGenerator(MemoryGenerator):
                         "target_edge_id: "
                         f"{parsed['target_edge_id']} != {target_edge_id}"
                     )
+                operations = [
+                    *parsed["insight_operations"],
+                    *parsed["rule_operations"],
+                    *parsed["checklist_operations"],
+                ]
+                if delete_only:
+                    if any(item["operation"] != "DELETE" for item in operations):
+                        raise ValueError(
+                            "Tool Summary verifier must return DELETE "
+                            "operations only."
+                        )
+                    if allowed_delete_ids is not None:
+                        for key, id_key in (
+                            ("insight_operations", "insight_id"),
+                            ("rule_operations", "rule_id"),
+                            ("checklist_operations", "checklist_id"),
+                        ):
+                            unexpected = {
+                                int(item[id_key])
+                                for item in parsed[key]
+                                if int(item[id_key])
+                                not in allowed_delete_ids.get(key, set())
+                            }
+                            if unexpected:
+                                raise ValueError(
+                                    "Tool Summary verifier attempted to "
+                                    f"delete unchanged item IDs: {sorted(unexpected)}"
+                                )
+                elif any(item["operation"] == "DELETE" for item in operations):
+                    raise ValueError(
+                        "Tool Summary merger must not return DELETE operations; "
+                        "deletion is reserved for the verifier."
+                    )
                 return parsed
             except ValueError as exc:
                 last_error = exc
@@ -133,13 +181,17 @@ class PromptMemoryGenerator(MemoryGenerator):
                     "Return a corrected Tool Summary update JSON object only. "
                     "Do not repeat the invalid structure. Every item in "
                     "insight_operations must follow the exact schema. Use an "
-                    "empty operation array "
-                    "when no operation is needed. Return checklist changes "
-                    "only as ADD or REMOVE items; do not return a complete "
-                    "checklist.\n"
-                    "Previous invalid response:\n"
-                    f"{raw}"
+                    "empty operation array when no operation is needed. "
                 )
+                correction += (
+                    "Every operation must be DELETE; do not return a complete "
+                    "checklist.\n"
+                    if delete_only
+                    else "Return checklist changes only as ADD or REMOVE items; "
+                    "DELETE is reserved for the verifier. Do not return a "
+                    "complete checklist.\n"
+                )
+                correction += f"Previous invalid response:\n{raw}"
         raise ValueError(
             "Tool Summary merger returned invalid JSON after "
             f"{attempts} attempts: {last_error}"
@@ -281,6 +333,41 @@ class PromptMemoryGenerator(MemoryGenerator):
             ),
             target_edge_id,
         )
+
+    def verify_tool_summary(
+        self,
+        trajectory_summary: dict[str, Any],
+        all_tool_summaries: list[dict[str, Any]],
+        target_edge_id: str,
+        changed_items: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        update = self._complete_and_parse_tool_summary(
+            tool_summary_verifier_system_prompt(all_tool_summaries),
+            tool_summary_verifier_user_prompt(
+                {
+                    "target_edge_id": target_edge_id,
+                    "trajectory_summary": trajectory_summary,
+                    "changed_items": changed_items,
+                }
+            ),
+            target_edge_id,
+            delete_only=True,
+            allowed_delete_ids={
+                "insight_operations": {
+                    int(item["insight_id"])
+                    for item in changed_items["insights"]
+                },
+                "rule_operations": {
+                    int(item["rule_id"])
+                    for item in changed_items["rules"]
+                },
+                "checklist_operations": {
+                    int(item["checklist_id"])
+                    for item in changed_items["checklist"]
+                },
+            },
+        )
+        return update
 
 
 class RuleBasedMemoryGenerator(MemoryGenerator):
@@ -450,6 +537,20 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
             "insight_operations": insight_operations,
             "rule_operations": rule_operations,
             "checklist_operations": checklist_operations,
+        }
+
+    def verify_tool_summary(
+        self,
+        trajectory_summary: dict[str, Any],
+        all_tool_summaries: list[dict[str, Any]],
+        target_edge_id: str,
+        changed_items: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        return {
+            "target_edge_id": target_edge_id,
+            "insight_operations": [],
+            "rule_operations": [],
+            "checklist_operations": [],
         }
 
 

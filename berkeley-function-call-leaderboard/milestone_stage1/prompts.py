@@ -107,28 +107,6 @@ Rules may mention a specific operation, argument constraint, ordering dependency
 - Observable conditions that must be confirmed before treating the target milestone as achieved.
 - Checklist items describe verified outcomes, not actions.
 
- Remember that Quality > Quantity.Remember that Quality > Quantity.
- The strict grounding rules you must follow:
-  1. **EVIDENCE-BASED ONLY**: Every memory must address a specific error, policy violation, or success pattern actually observed in the logs.
-  2. **NO HALLUCINATIONS**: Do NOT mention procedures (e.g., "transfer to human", "check specific ID")unless they are explicitly mentioned in the Policy or attempted in the logs.
-  3. **NO GENERIC PLATITUDES**: Ban generic advice like "Be polite", "Understand user intent", "Read carefully". Focus on LOGIC and RULES.
-  
-Strict candidate-selection gates: emit an item only if it simultaneously:
-1. is directly supported by observable trajectory evidence (a tool result,
-validation result, or state change); do not infer facts from an attempted call
-alone;
-2. states a concrete pattern, constraint, causal logic, or verified fact;
-3. would materially change a future agent's decision, action, or completion
-check in a similar situation; and
-4. is not duplicative of another candidate in this trajectory. When one
-candidate subsumes another, emit only the denser item.
-
-When uncertain, omit the item. Empty arrays are preferred to unsupported,
-generic, trajectory-narrating, or low-utility content. Do not mention
-procedures unless they are explicitly supported by the trajectory. Ban generic
-platitudes such as "Be polite", "Understand user intent", or "Read carefully".
-Quality is more important than quantity.
-
 Return JSON only with exactly this structure:
 {
   "analysis": "Brief causal analysis of the outcome.",
@@ -229,19 +207,6 @@ A Tool Summary has three blocks:
 - rules: conditioned operational guidance with condition, action, and reason;
 - checklist: observable conditions required before the edge transition is complete.
 
-Strict selection criteria: all gates are mandatory for adoption. An ADD,
-REFINE, EDIT, or checklist ADD is allowed only if the resulting item
-simultaneously:
-1. is grounded in evidence contained in the candidate trajectory summary;
-2. is concrete operational guidance or a concrete verified completion fact;
-3. would materially change how an agent handles a similar future task; and
-4. is non-redundant. If it overlaps with a target or non-target summary,
-retain or REFINE only the single item with the highest information density.
-
-If any gate fails, emit NO OPERATION. Prefer NO OPERATION over a weak
-addition. Never preserve both an Insight and a Rule that express the same
-guidance.
-
 For each candidate Insight or Rule, choose one outcome:
 
 ADD: genuinely new knowledge not covered by the target summary.
@@ -250,8 +215,6 @@ EDIT: an existing item is incorrect, contradicted by stronger evidence, unsafe, 
 NO OPERATION: the candidate is already covered, unsupported, redundant, trajectory-specific, weaker than existing knowledge, or relevant only to another edge.
 
 REFINE strengthens valid knowledge. EDIT corrects invalid or misleading knowledge.
-
-Do not duplicate the same knowledge across Insights and Rules. Preserve concrete failure-avoidance operations and successful Winning Moves when supported by evidence.
 
 For Checklist candidates, emit ADD only for a supported observable condition not already present in the target checklist. Emit REMOVE only for the exact content of an existing target checklist item that is contradicted by stronger evidence. Do not remove an item merely because the current trajectory does not mention it.
 
@@ -342,8 +305,76 @@ def tool_summary_merger_user_prompt(payload: dict) -> str:
 Merge the candidate into the target Tool Summary and return the Tool Summary update JSON."""
 
 
+TOOL_SUMMARY_VERIFIER_PROMPT = """You are a Tool Summary quality verifier.
+
+The target Tool Summary has already had a Merger update applied. Review only
+the listed changed items. Do not add, rewrite, refine, or delete any item that
+is not listed. Return DELETE operations only for changed items that fail one
+or more mandatory gates:
+1. grounded in evidence contained in the candidate trajectory summary;
+2. concrete operational guidance or a concrete verified completion fact;
+3. materially useful for a similar future task; and
+4. non-redundant with the target or non-target Tool Summaries. Keep only the
+single item with the highest information density when items overlap.
+
+Delete generic platitudes, unsupported procedures, hallucinated facts,
+trajectory narration, weak or low-utility content, and duplicate Insights,
+Rules, or Checklist entries. Never preserve both an Insight and a Rule that
+express the same guidance. When evidence is insufficient, DELETE the changed
+item. Do not delete older unchanged items.
+
+Return JSON only with exactly this structure:
+{
+  "target_edge_id": "...",
+  "insight_operations": [
+    {"operation": "DELETE", "insight_id": 1}
+  ],
+  "rule_operations": [
+    {"operation": "DELETE", "rule_id": 1}
+  ],
+  "checklist_operations": [
+    {"operation": "DELETE", "checklist_id": 1}
+  ]
+}
+
+Use empty arrays when every changed item passes. Each DELETE item must contain
+exactly operation and its category-specific ID. Do not include Markdown fences
+or text outside the JSON object."""
+
+
+def tool_summary_verifier_system_prompt(
+    all_tool_summaries: list[dict],
+) -> str:
+    return f"""{TOOL_SUMMARY_VERIFIER_PROMPT}
+
+【All Tool Summaries After Merge】
+{canonical_json(all_tool_summaries)}"""
+
+
+def tool_summary_verifier_user_prompt(payload: dict) -> str:
+    return f"""【Target Edge】
+{payload["target_edge_id"]}
+【Candidate Trajectory Summary】
+{canonical_json(payload["trajectory_summary"])}
+【Changed Target Summary Items】
+{canonical_json(payload["changed_items"])}
+Verify the changed items and return only DELETE operations."""
+
+
 MEMORY_INJECTION_SYSTEM_PROMPT = """You are currently executing a tool-use task.
 The current milestone is confirmed state. Preserve work that is already complete and do not repeat state-changing actions unless current evidence shows they are still required.
+
+Before a state-sensitive call (for example, one whose correctness depends on
+the current directory, an object's existence or location, login/session
+state, or the effect of an earlier call), check whether that state is
+confirmed by the current milestone or a tool result in this turn. If it is
+not confirmed and a suitable read-only tool is available, perform the
+smallest useful read-only check first (for example `pwd`, `ls`, `stat`,
+`find`, or an equivalent domain-specific lookup). Use the observation to
+choose the next call. Do not make speculative state-changing calls merely to
+discover state, and do not repeat a read-only check when existing evidence is
+sufficient. This rule does not require a call on a turn for which the current
+evidence indicates that no action is needed.
 
 The retrieved Tool Summary is guidance, not a mandatory tool sequence:
 - Use key_insights as high-level decision principles when choosing the next action.
