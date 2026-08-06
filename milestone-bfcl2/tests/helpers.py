@@ -29,6 +29,32 @@ class QueryEmbedder(Embedder):
         return [0.25, 0.25, 0.25, 0.25]
 
 
+class RankedEmbedder(Embedder):
+    provider_name = "test"
+    model_name = "ranked-v1"
+
+    def embed(self, text: str) -> list[float]:
+        lowered = text.lower()
+        vectors = (
+            ("rank_empty_one", [0.999, 0.045, 0.0]),
+            ("rank_empty_two", [0.995, 0.1, 0.0]),
+            ("rank_success_one", [0.96, 0.28, 0.0]),
+            ("rank_success_two", [0.92, 0.392, 0.0]),
+            ("rank_below", [0.85, 0.527, 0.0]),
+            ("rank_low_summary", [0.8, 0.6, 0.0]),
+            ("rank_target", [1.0, 0.0, 0.0]),
+            ("insight_member_one", [1.0, 0.0, 0.0]),
+            ("insight_member_two", [0.995, 0.1, 0.0]),
+            ("insight_owner", [0.9, 0.435, 0.0]),
+            ("insight_target", [1.0, 0.0, 0.0]),
+            ("rank_destination", [0.0, 0.0, 1.0]),
+        )
+        for marker, vector in vectors:
+            if marker in lowered:
+                return vector
+        return [0.0, 1.0, 0.0]
+
+
 class FakeCase:
     def __init__(self, selector: str, turn_count: int = 2):
         self.case_id = selector.split(":", 1)[-1]
@@ -118,4 +144,3 @@ class FakeAgent:
             query_latency_seconds=0.01,
             query_steps=2,
         )
-

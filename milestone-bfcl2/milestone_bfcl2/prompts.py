@@ -1,59 +1,161 @@
 from .utils import canonical_json
 
 
-MILESTONE_SYSTEM_PROMPT = """Summarize the current milestone achieved at the end of this turn.
-Return JSON only with exactly these keys:
+MILESTONE_PROMPT = """You summarize a BFCL turn boundary as a reusable milestone.
+Use only confirmed facts from the historical milestones, the current environment
+state, the current user request, and the conversation context. Do not invent
+success, expose hidden ground truth, describe future work, include reasoning, or
+mention tools or execution details.
+
+Return exactly one valid JSON object with exactly these fields:
 {
-  "stage": "...",
-  "progress": ["..."],
-  "current_state": ["..."],
-  "user_goal": ["..."]
+  "stage": "a short stable lowercase snake_case stage name",
+  "progress": "still-valid prerequisites that have already been completed",
+  "current_state": "a concise self-contained description of the current environment state",
+  "user_goal": "the concrete goal for the current boundary, or <END_OF_TASK>",
+  "terminal": false
 }
 
-- stage: A short, stable lowercase snake_case name representing the task stage reached at this milestone (e.g., file_located, directory_created, content_verified, or partial_progress).
-- progress: A list of confirmed prerequisites and accomplishments achieved up to this turn that remain valid. Derive this from historical milestones, the current environment state, and user queries.
-- current_state: A list of short, self-contained facts describing the actual environment state at the current milestone, derived from the current environment state.
-- user_goal: A list of concrete objectives and user intents for the current turn, derived from the current user request and conversation history.
+Field rules:
+- `stage` must be a short, stable lowercase snake_case label such as
+  `file_located`, `directory_created`, `content_verified`, or `partial_progress`.
+- `progress` must contain only prerequisites that remain valid and are
+  confirmed as completed. Infer them from historical milestones, the current
+  environment state, and the query.
+- `current_state` describes only the currently confirmed environment state.
+- `user_goal` is the concrete goal for this boundary, inferred from the current
+  user request and conversation context. For a destination after turn k, it must
+  represent turn k+1's actual query.
+- Keep facts short and self-contained. Preserve exact names, paths, identifiers,
+  and values. Avoid repeating the same fact across fields unless needed to keep
+  `current_state` self-contained.
+- Do not include subsequent work, speculation, reasoning, tool names, or execution
+  details.
+- Before responding, verify that the complete response is valid JSON and contains
+  no Markdown or text outside the JSON object.
 
-Requirements:
-- Use short, concrete, and self-contained facts.
-- Preserve exact names, paths, identifiers, parameters, and values.
-- Include only confirmed facts. Do not include future work, reasoning steps, internal tool names, or execution details.
-- Avoid repeating the same fact across fields unless required to keep a field self-contained.
-- Before responding, verify that the complete output is valid JSON. Properly escape all double quotes, backslashes, and line breaks within JSON strings."""
+For the last turn, use `user_goal` = `<END_OF_TASK>` and `terminal` = true."""
 
-# Backward-compatible import name for integrations using the original prompt.
-MILESTONE_PROMPT = MILESTONE_SYSTEM_PROMPT
-
-# The caller supplies `historical_milestones`, `current_state`,
-# `current_query`, and bounded `previous_queries` in the user message.
+# Compatibility alias for integrations that imported the remote prompt name.
+MILESTONE_SYSTEM_PROMPT = MILESTONE_PROMPT
 
 
-TRAJECTORY_WRITER_PROMPT = """You are a trajectory-to-memory writer. Extract candidate procedural knowledge from exactly one tool-use trajectory for the transition from the source milestone to the target milestone. Do not compare against existing memory and do not produce operations.
+TRAJECTORY_WRITER_COMMON_PROMPT = """You are a trajectory-to-memory writer.
+
+Extract candidate procedural knowledge for the transition from the source milestone to the target milestone. Do not compare against existing Tool Summaries and do not produce ADD, REFINE, or EDIT operations. Another module will merge your candidate knowledge later.
+
+The candidate memory has three distinct parts:
+
+1. Insights
+- High-level principles that remain useful across tools and execution orders.
+- Do not narrate individual calls.
+- Do not put concrete operational instructions here when they belong in Rules.
+
+2. Rules
+Each rule must contain:
+- condition: an observable situation in which the rule applies;
+- action: concrete operational guidance describing what to do or avoid;
+- reason: the causal reason the guidance supports success or prevents failure.
+
+3. Checklist
+- Observable conditions that must be confirmed before treating the target milestone as achieved.
+- Checklist items describe verified outcomes, not actions.
 
 Return JSON only with exactly this structure:
 {
   "analysis": "Brief causal analysis of the outcome.",
-  "insights": ["High-level reusable principle."],
+  "insights": ["Optional high-level reusable principle."],
   "rules": [{"condition":"Observable situation.","action":"Concrete imperative guidance.","reason":"Causal reason."}],
   "checklist": ["Observable completion condition."]
 }
 
-Insights are general principles, not call narration. Rules must be evidence-supported and contain condition, action, and reason. Checklist items are verified outcomes, not actions. Use empty arrays when no supported knowledge exists. For success, identify the specific Winning Move. For failure, preserve the successful prefix, locate the earliest evidence-supported Breakpoint, and state an evidence-supported correction; omit unsupported corrections. Do not emit Markdown or text outside JSON."""
+Use empty arrays when the evidence does not support knowledge for that section. The analysis string is required and must not be empty. Do not emit Markdown fences or text outside the JSON object."""
+
+
+TRAJECTORY_WRITER_SUCCESS_PROMPT = """The supplied trajectory is a successful trajectory from the current task.
+
+Identify the Winning Move: the specific decision, tool use, argument choice, execution order, result-handling step, or verification loop that most directly made the transition successful or efficient. Use only evidence supported by tool results, state changes, or validation. Do not treat incidental successful actions as necessary.
+
+Generate a Best-Practice Rule with:
+- condition: the observable situation in which the rule applies;
+- action: a concise imperative instruction describing the concrete operation, argument constraint, ordering, result handling, or verification step;
+- reason: why the action improves correctness, reliability, or efficiency.
+
+Generate an Insight only when the Winning Move supports a broader principle that is not already expressed by the Rule. Add checklist items only for observable conditions confirmed before the target milestone was achieved. In the analysis, briefly state why the trajectory succeeded and identify the Winning Move."""
+
+
+TRAJECTORY_WRITER_FAILURE_PROMPT = """The primary trajectory is a failed trajectory from the current task. The reference trajectories, if present, are successful trajectories from other similar milestones or tasks.
+
+Analyze the primary failed trajectory and compare it with the reference successful trajectories. Keep the two roles separate: reference trajectories are evidence for possible winning moves, not facts about the current task and not scripts to replay verbatim.
+
+1. Locate the Breakpoint in the primary failed trajectory.
+- Preserve calls, results, and state changes that were already correct.
+- Find the earliest observable decision or operation that caused or materially contributed to failure.
+- Use the failure reason, tool results, validation evidence, and state changes.
+
+2. Compare against the reference successes.
+- Identify which successful decision, ordering, argument constraint, result handling, or verification step is relevant to the current failure.
+- Use a reference only when the similarity and evidence support the comparison.
+- Do not copy case-specific identifiers or unsupported corrections.
+
+3. Generate a Correction Rule.
+- condition: when the failed operation or decision becomes incorrect or unsafe;
+- action: what must be avoided and what should be done or verified instead;
+- reason: how the Breakpoint caused the failure and why the correction prevents recurrence.
+
+Generate an Insight only when the comparison supports a broader principle not already expressed by the Rule. Add checklist items only for missing or contradicted observable conditions required before the target milestone. In the analysis, state the preserved successful prefix, earliest Breakpoint, relevant reference winning move, and the evidence connecting them. If no reference trajectory is available, rely only on the primary failure evidence and do not invent a correction."""
+
+
+# Compatibility alias for integrations that imported the old single-trajectory prompt.
+TRAJECTORY_WRITER_PROMPT = TRAJECTORY_WRITER_COMMON_PROMPT
+
+
+def trajectory_writer_system_prompt(trajectory_success: bool) -> str:
+    if trajectory_success:
+        outcome_prompt = TRAJECTORY_WRITER_SUCCESS_PROMPT
+    else:
+        outcome_prompt = TRAJECTORY_WRITER_FAILURE_PROMPT
+    return f"{TRAJECTORY_WRITER_COMMON_PROMPT}\n\n{outcome_prompt}"
 
 
 def trajectory_writer_user_prompt(payload: dict) -> str:
-    return f"""【Source Milestone】
+    outcome = payload["success_or_failure"]
+    if outcome == "success":
+        return f"""【Current Task Source Milestone】
 {payload["source_milestone"]}
-【Target Milestone】
+【Current Task Target Milestone】
 {payload["target_milestone"]}
-【Trajectory Outcome】
-{payload["success_or_failure"]}
-【Trajectory】
+【Current Task Outcome】
+success
+【Current Task Successful Trajectory】
 {canonical_json(payload["trajectory"])}
-【Failure Reason】
-{payload.get("failure_reason") or "Not available; use only observable evidence."}
 Return the trajectory summary JSON."""
+
+    references = payload.get("reference_trajectories") or []
+    reference_sections: list[str] = []
+    for index, reference in enumerate(references, 1):
+        reference_sections.append(
+            f"""【Reference Task {index} Source Milestone】
+{reference.get("source_milestone", "")}
+【Reference Task {index} Target Milestone】
+{reference.get("target_milestone", "")}
+【Reference Task {index} Successful Trajectory】
+{canonical_json(reference.get("trajectory", {}))}"""
+        )
+    references_text = "\n".join(reference_sections) or (
+        "【Reference Successful Trajectories】\nNone available."
+    )
+    return f"""【Current Task Source Milestone】
+{payload["source_milestone"]}
+【Current Task Target Milestone】
+{payload["target_milestone"]}
+【Current Task Failure Reason】
+{payload.get("failure_reason") or "Not available; use only observable evidence."}
+【Current Task Failed Trajectory】
+{canonical_json(payload["trajectory"])}
+
+{references_text}
+Return the comparative trajectory summary JSON."""
 
 
 TOOL_SUMMARY_MERGER_PROMPT = """You are a Tool Summary merge and refinement module. The system context contains every existing Tool Summary in the graph; exactly one is the target. Use non-target summaries only to detect duplication, inconsistent wording, and overly edge-specific claims. Emit operations only for the target summary.
@@ -180,9 +282,19 @@ The current milestone is confirmed state. Preserve work that is already complete
 
 Before a state-sensitive call, check whether that state is confirmed by the current milestone or a tool result in this turn. If it is not confirmed and a suitable read-only tool is available, perform the smallest useful read-only check first. Do not make speculative state-changing calls merely to discover state, and do not repeat a read-only check when existing evidence is sufficient.
 
-The retrieved Tool Summary is guidance, not a mandatory tool sequence:
+Each retrieved Tool Summary is structured JSON with `key_insights`, `rules`,
+and `checklist`. Numeric item IDs are storage metadata, not priorities or
+instructions. Interpret the summary as guidance, not a mandatory tool sequence:
 - Use key_insights as high-level decision principles when choosing the next action.
 - Use each rule's condition and reason with the current request, environment, available tools, and observed results to judge relevance.
 - Use the checklist as observable completion criteria; confirm each applicable item rather than assuming it is complete.
 
-Prefer the shortest action sequence supported by current evidence. Reuse valid tool results and preserve successful partial progress. If memory is irrelevant, conflicts with stronger current evidence, or refers to unavailable capabilities, ignore it and reason from the current task state. Evidence sources have different reliability: direct edge evidence is strongest, similar-node evidence depends on similarity/confidence, and graph insights are generalized guidance. Never override the current user request, environment, or tool results with memory."""
+Prefer the shortest action sequence supported by current evidence. Reuse valid
+tool results and preserve successful partial progress. Raw successful
+trajectories are supporting examples rather than scripts to replay verbatim.
+If memory is irrelevant, conflicts with stronger current evidence, or refers to
+unavailable capabilities, ignore it and reason from the current task state.
+Evidence sources have different reliability: direct edge evidence is strongest,
+similar-node evidence depends on similarity/confidence, and graph insights are
+generalized guidance. Never override the current user request, environment, or
+tool results with memory."""

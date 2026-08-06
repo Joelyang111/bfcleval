@@ -293,7 +293,7 @@ class SummaryVersion:
 class ToolSummaryEdge:
     edge_id: str
     source_node_id: str
-    destination_node_id: str
+    destination_node_id: str | None
     items: list[KnowledgeItem] = field(default_factory=list)
     success_trajectory_ids: list[str] = field(default_factory=list)
     failure_trajectory_ids: list[str] = field(default_factory=list)
@@ -316,6 +316,7 @@ class ToolSummaryEdge:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ToolSummaryEdge":
+        destination = raw.get("destination_node_id")
         summary = ToolSummary.from_dict(raw.get("tool_summary"))
         if not raw.get("tool_summary"):
             summary = ToolSummary.from_dict(
@@ -324,7 +325,9 @@ class ToolSummaryEdge:
         edge = cls(
             edge_id=str(raw["edge_id"]),
             source_node_id=str(raw["source_node_id"]),
-            destination_node_id=str(raw["destination_node_id"]),
+            destination_node_id=(
+                str(destination) if destination is not None else None
+            ),
             items=[KnowledgeItem.from_dict(item) for item in raw.get("items", [])],
             success_trajectory_ids=[str(item) for item in raw.get("success_trajectory_ids", [])],
             failure_trajectory_ids=[str(item) for item in raw.get("failure_trajectory_ids", [])],
@@ -612,7 +615,7 @@ class BatchRecord:
 
 @dataclass
 class GraphData:
-    schema_version: int = 2
+    schema_version: int = 3
     graph_version: int = 0
     embedding_provider: str = ""
     embedding_model: str = ""

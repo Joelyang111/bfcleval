@@ -10,13 +10,20 @@ from .utils import atomic_write_text
 
 @dataclass
 class GraphConfig:
-    milestone_match_threshold: float = 0.95
+    # Identity lookup is deliberately much stricter than cluster/retrieval
+    # similarity.  A miss creates a new milestone instead of collapsing two
+    # merely related states into one canonical node.
+    milestone_identity_threshold: float = 0.98
     cluster_similarity_threshold: float = 0.80
     cluster_k: int = 5
     similar_memory_k: int = 2
+    # Retained for config compatibility. Insight retrieval now uses only the
+    # current matched milestone's membership in each Insight's recorded
+    # cluster (or owner identity), so this legacy search-k is not consulted.
     insight_search_k: int = 5
     insight_evidence_milestones: int = 5
     insight_trajectory_k: int = 3
+    tool_summary_injection_threshold: float = 0.85
     trajectory_injection_threshold: float = 0.90
     direct_trajectory_limit: int = 1
     failure_retention: int = 2
@@ -26,8 +33,9 @@ class GraphConfig:
         if self.cluster_k < 1:
             raise ValueError("graph.cluster_k must be at least 1")
         for name in (
-            "milestone_match_threshold",
+            "milestone_identity_threshold",
             "cluster_similarity_threshold",
+            "tool_summary_injection_threshold",
             "trajectory_injection_threshold",
             "small_change_trigger_ratio",
         ):
@@ -100,7 +108,16 @@ class ExperimentConfig:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ExperimentConfig":
         values = dict(raw)
-        values["graph"] = GraphConfig(**values.get("graph", {}))
+        graph_values = dict(values.get("graph", {}))
+        # Read old experiment configs without keeping the ambiguous name in
+        # newly written configs.  Its value now has identity-match semantics.
+        legacy_threshold = graph_values.pop("milestone_match_threshold", None)
+        if (
+            "milestone_identity_threshold" not in graph_values
+            and legacy_threshold is not None
+        ):
+            graph_values["milestone_identity_threshold"] = legacy_threshold
+        values["graph"] = GraphConfig(**graph_values)
         values["embedding"] = EmbeddingConfig(**values.get("embedding", {}))
         values["generator"] = GeneratorConfig(**values.get("generator", {}))
         values["agent"] = AgentConfig(**values.get("agent", {}))
@@ -128,11 +145,11 @@ class ExperimentConfig:
             raise ValueError("concurrency must be at least 1")
         if self.graph_rebuild_interval is not None and self.graph_rebuild_interval < 1:
             raise ValueError("graph_rebuild_interval must be at least 1")
+        if not self.run_baseline and not self.run_stage2:
+            raise ValueError("At least one of run_baseline or run_stage2 must be true")
 
     def resolved_graph_rebuild_interval(self) -> int:
         return self.graph_rebuild_interval or self.concurrency
-        if not self.run_baseline and not self.run_stage2:
-            raise ValueError("At least one of run_baseline or run_stage2 must be true")
 
     def resolved_case_ids(self) -> list[str]:
         if not self.case_categories:

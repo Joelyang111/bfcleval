@@ -16,7 +16,7 @@ from .generator import MemoryGenerator, RuleBasedMemoryGenerator
 from .graph import GraphStore
 from .retrieval import MemoryRetriever
 from .updater import SerialGraphUpdater
-from .utils import flatten_query, redact
+from .utils import canonical_json, flatten_query, redact
 
 
 @dataclass(frozen=True)
@@ -48,12 +48,14 @@ class EpisodeWorker:
         generator: MemoryGenerator,
         config: ExperimentConfig,
         graph_snapshot: GraphStore,
+        online_updater: SerialGraphUpdater | None = None,
         agent_factory: Callable[[Any], Any] | None = None,
     ):
         self.runtime = runtime
         self.generator = generator
         self.config = config
         self.graph_snapshot = graph_snapshot
+        self.online_updater = online_updater
         self.agent_factory = agent_factory
         self.boundary_generator = RuleBasedMemoryGenerator()
 
@@ -64,17 +66,16 @@ class EpisodeWorker:
     def run(self, job: EpisodeJob) -> EpisodeExecution:
         started = time.monotonic()
         case = self.runtime.load_case(job.case_selector)
+        case_id = self.runtime.case_id(case)
         session = self.runtime.create_session(case)
         agent = (
             self.agent_factory(case)
             if self.agent_factory is not None
             else self.runtime.build_agent(case, self.config.agent)
         )
-        retriever = MemoryRetriever(self.graph_snapshot)
         turns: list[TurnExecution] = []
         current_summary: MilestoneSummary | None = None
-        milestone_history: list[MilestoneSummary] = []
-        query_history: list[str] = []
+        confirmed_progress: list[str] = []
 
         for turn_index in range(self.runtime.turn_count(case)):
             prepared = session.prepare_turn(turn_index)
@@ -85,17 +86,26 @@ class EpisodeWorker:
                     job.mode,
                     {
                         "current_query": current_query,
+                        "next_query": current_query,
                         "current_state": state_before,
                         "confirmed_progress": "No progress has been confirmed yet.",
-                        "historical_milestones": [],
-                        "previous_queries": [],
+                        "previous_milestone": None,
                         "terminal": False,
                     }
                 )
-                milestone_history.append(current_summary)
 
+            if job.mode == "stage2" and self.online_updater is not None:
+                self.online_updater.ensure_source_milestone(
+                    summary=current_summary,
+                    batch_id=job.batch_id,
+                    episode_id=job.episode_id,
+                    turn_index=turn_index,
+                )
+                retrieval_graph = self.online_updater.snapshot()
+            else:
+                retrieval_graph = self.graph_snapshot
             injection = (
-                retriever.retrieve(current_summary)
+                MemoryRetriever(retrieval_graph).retrieve(current_summary)
                 if job.mode == "stage2"
                 else MemoryInjection.empty()
             )
@@ -118,6 +128,13 @@ class EpisodeWorker:
             state_after = redact(session.model_state())
             if success:
                 session.commit_model_turn(output.result_steps)
+                confirmed_progress.append(
+                    self._progress_text(
+                        current_query=current_query,
+                        tool_calls=output.call_steps,
+                        tool_results=output.result_steps,
+                    )
+                )
 
             terminal = turn_index + 1 >= self.runtime.turn_count(case)
             next_messages = (
@@ -125,58 +142,76 @@ class EpisodeWorker:
                 if terminal
                 else self.runtime.turn_messages(case, turn_index + 1)
             )
+            next_query = (
+                self.config.terminal_query
+                if terminal
+                else flatten_query(next_messages)
+            )
             destination = None
             if success:
                 destination = self._summarize_boundary(
                     job.mode,
                     {
                         "current_query": current_query,
+                        "next_query": next_query,
                         "current_state": state_after,
-                        "historical_milestones": [
-                            self._milestone_payload(item)
-                            for item in milestone_history
-                        ],
-                        "previous_queries": query_history[-8:],
+                        "confirmed_progress": "\n".join(confirmed_progress),
+                        "previous_milestone": current_summary.embedding_text(),
+                        "completed_tool_calls": output.call_steps,
+                        "completed_tool_results": output.result_steps,
+                        "bfcl_validation": validation,
                         "terminal": terminal,
                     }
                 )
-                if destination.terminal != terminal:
+                if destination.user_query != next_query or destination.terminal != terminal:
+                    # The boundary contract is enforced even for a misbehaving LLM.
                     destination = MilestoneSummary(
-                        user_query=destination.user_query,
+                        user_query=next_query,
                         current_stage=destination.current_stage,
                         current_state=destination.current_state,
                         confirmed_progress=destination.confirmed_progress,
                         terminal=terminal,
                     )
 
-            turns.append(
-                TurnExecution(
-                    turn_index=turn_index,
-                    source_summary=current_summary,
-                    destination_summary=destination,
-                    query_messages=prepared.messages,
-                    next_query_messages=next_messages,
-                    state_before=state_before,
-                    state_after=state_after,
-                    available_functions=prepared.available_function_names,
-                    tool_calls=output.call_steps,
-                    tool_results=output.result_steps,
-                    raw_responses=output.raw_responses,
-                    success=success,
-                    bfcl_validation=redact(validation),
-                    memory_injection=injection,
-                    input_tokens=int(output.input_tokens),
-                    output_tokens=int(output.output_tokens),
-                    query_latency_seconds=float(output.query_latency_seconds),
-                    query_steps=int(output.query_steps),
-                )
+            turn_execution = TurnExecution(
+                turn_index=turn_index,
+                source_summary=current_summary,
+                destination_summary=destination,
+                query_messages=prepared.messages,
+                next_query_messages=next_messages,
+                state_before=state_before,
+                state_after=state_after,
+                available_functions=prepared.available_function_names,
+                tool_calls=output.call_steps,
+                tool_results=output.result_steps,
+                raw_responses=output.raw_responses,
+                success=success,
+                bfcl_validation=redact(validation),
+                memory_injection=injection,
+                input_tokens=int(output.input_tokens),
+                output_tokens=int(output.output_tokens),
+                query_latency_seconds=float(output.query_latency_seconds),
+                query_steps=int(output.query_steps),
             )
+            turns.append(turn_execution)
+            if job.mode == "stage2" and self.online_updater is not None:
+                self.online_updater.record_episode(
+                    EpisodeExecution(
+                        episode_id=job.episode_id,
+                        batch_id=job.batch_id,
+                        worker_id=job.worker_id,
+                        case_id=case_id,
+                        repetition=job.repetition,
+                        mode=job.mode,
+                        success=success,
+                        turns=[turn_execution],
+                    ),
+                    batch_id=job.batch_id,
+                )
             if not success and self.config.terminate_episode_on_failure:
                 break
             if destination is not None:
                 current_summary = destination
-                milestone_history.append(destination)
-                query_history.append(current_query)
 
         episode_success = (
             len(turns) == self.runtime.turn_count(case)
@@ -186,7 +221,7 @@ class EpisodeWorker:
             episode_id=job.episode_id,
             batch_id=job.batch_id,
             worker_id=job.worker_id,
-            case_id=self.runtime.case_id(case),
+            case_id=case_id,
             repetition=job.repetition,
             mode=job.mode,
             success=episode_success,
@@ -195,13 +230,19 @@ class EpisodeWorker:
         )
 
     @staticmethod
-    def _milestone_payload(summary: MilestoneSummary) -> dict[str, Any]:
-        return {
-            "stage": summary.stage,
-            "progress": summary.progress,
-            "current_state": summary.current_state.split("\n"),
-            "user_goal": summary.user_goal,
-        }
+    def _progress_text(
+        *,
+        current_query: str,
+        tool_calls: list[list[str]],
+        tool_results: list[list[str]],
+    ) -> str:
+        return canonical_json(
+            {
+                "completed_query": current_query,
+                "validated_tool_calls": tool_calls,
+                "observed_results": tool_results,
+            }
+        )
 
 
 class ExperimentRunner:
@@ -224,9 +265,14 @@ class ExperimentRunner:
         self.progress = progress or (lambda _: None)
         self.checkpoint = checkpoint or (lambda _: None)
 
-    def run(self) -> ExperimentResult:
-        baseline: list[EpisodeExecution] = []
-        stage2: list[EpisodeExecution] = []
+    def run(
+        self,
+        *,
+        initial_baseline: list[EpisodeExecution] | None = None,
+        initial_stage2: list[EpisodeExecution] | None = None,
+    ) -> ExperimentResult:
+        baseline: list[EpisodeExecution] = list(initial_baseline or [])
+        stage2: list[EpisodeExecution] = list(initial_stage2 or [])
 
         if self.config.run_baseline:
             empty_graph = GraphStore.create(self.graph.embedder, self.graph.config)
@@ -255,7 +301,11 @@ class ExperimentRunner:
                     )
 
         if self.config.run_stage2:
-            updater = SerialGraphUpdater(self.graph, self.generator)
+            updater = SerialGraphUpdater(
+                self.graph,
+                self.generator,
+                max_workers=self.config.concurrency,
+            )
             for repetition in range(self.config.repetitions_per_case):
                 selector_chunks = self._selector_chunks()
                 for chunk_index, selectors in enumerate(selector_chunks):
@@ -266,6 +316,24 @@ class ExperimentRunner:
                         batch_id=batch_id,
                         selectors=selectors,
                     )
+                    # A checkpoint may contain a complete episode wave whose
+                    # batch-end extraction was interrupted. Reuse those outcomes
+                    # and replay only missing online base updates.
+                    if any(
+                        batch.batch_id == batch_id
+                        for batch in self.graph.data.batches
+                    ):
+                        continue
+                    existing_by_id = {
+                        episode.episode_id: episode
+                        for episode in stage2
+                        if episode.batch_id == batch_id
+                    }
+                    pending_jobs = [
+                        job
+                        for job in jobs
+                        if job.episode_id not in existing_by_id
+                    ]
                     version = self.graph.data.graph_version
                     self.progress(
                         f"stage2 batch {batch_id} "
@@ -273,10 +341,27 @@ class ExperimentRunner:
                         f"{len(selector_chunks)}): running {len(jobs)} episodes "
                         f"against graph version {version}"
                     )
-                    outcomes = self._run_batch(jobs, self.graph.snapshot())
-                    stage2.extend(outcomes)
-                    # Persist episode evidence before the serial writer starts;
-                    # this makes a later generator failure recoverable.
+                    outcomes = list(existing_by_id.values())
+                    for existing in outcomes:
+                        updater.record_episode(existing, batch_id=batch_id)
+                    if pending_jobs:
+                        outcomes.extend(
+                            self._run_batch(
+                                pending_jobs,
+                                updater.snapshot(),
+                                online_updater=updater,
+                            )
+                        )
+                    outcomes = sorted(
+                        outcomes,
+                        key=lambda item: (item.case_id, item.repetition, item.worker_id),
+                    )
+                    existing_episode_ids = {item.episode_id for item in stage2}
+                    stage2.extend(
+                        item for item in outcomes if item.episode_id not in existing_episode_ids
+                    )
+                    # Persist episode evidence and the already-built base graph
+                    # before batch-end Tool Summary/Insight extraction starts.
                     self.checkpoint(
                         ExperimentResult(
                             baseline_episodes=baseline,
@@ -284,7 +369,7 @@ class ExperimentRunner:
                             graph=self.graph,
                         )
                     )
-                    record = updater.apply_batch(outcomes, batch_id=batch_id)
+                    record = updater.finalize_batch(outcomes, batch_id=batch_id)
                     self.checkpoint(
                         ExperimentResult(
                             baseline_episodes=baseline,
@@ -293,7 +378,9 @@ class ExperimentRunner:
                         )
                     )
                     self.progress(
-                        f"stage2 batch {batch_id}: serial merge "
+                        f"stage2 batch {batch_id}: online graph committed + "
+                        f"parallel tool-summary/cluster/insight refresh "
+                        f"({self.config.concurrency} workers) "
                         f"{record.graph_version_before}->{record.graph_version_after}"
                     )
 
@@ -328,7 +415,11 @@ class ExperimentRunner:
         ]
 
     def _run_batch(
-        self, jobs: list[EpisodeJob], snapshot: GraphStore
+        self,
+        jobs: list[EpisodeJob],
+        snapshot: GraphStore,
+        *,
+        online_updater: SerialGraphUpdater | None = None,
     ) -> list[EpisodeExecution]:
         if not jobs:
             return []
@@ -337,6 +428,7 @@ class ExperimentRunner:
             generator=self.generator,
             config=self.config,
             graph_snapshot=snapshot,
+            online_updater=online_updater,
             agent_factory=self.agent_factory,
         )
         outcomes: list[EpisodeExecution] = []

@@ -16,14 +16,14 @@ from .domain import (
 from .llm import OpenAICompatibleChatClient, parse_json_object
 from .prompts import (
     INSIGHT_OPERATIONS_PROMPT,
-    MILESTONE_SYSTEM_PROMPT,
-    TRAJECTORY_WRITER_PROMPT,
+    MILESTONE_PROMPT,
     TOOL_SUMMARY_CHANGE_PROMPT,
     tool_summary_change_user_prompt,
     tool_summary_merger_system_prompt,
     tool_summary_merger_user_prompt,
     tool_summary_verifier_system_prompt,
     tool_summary_verifier_user_prompt,
+    trajectory_writer_system_prompt,
     trajectory_writer_user_prompt,
 )
 from .utils import canonical_json
@@ -43,6 +43,7 @@ class MemoryGenerator(ABC):
         failure_reason: str | None,
         source_milestone: str,
         target_milestone: str,
+        reference_trajectories: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -85,7 +86,7 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
     """Deterministic provider for tests and orchestration validation."""
 
     def summarize_milestone(self, context: dict[str, Any]) -> MilestoneSummary:
-        query = str(context.get("current_query") or "")
+        query = str(context.get("next_query") or context.get("current_query") or "")
         terminal = bool(context.get("terminal", False))
         progress = str(context.get("confirmed_progress", ""))
         if terminal:
@@ -107,6 +108,7 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
         *,
         trajectory: dict[str, Any], trajectory_success: bool, failure_reason: str | None,
         source_milestone: str, target_milestone: str,
+        reference_trajectories: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         calls = [call for step in trajectory.get("tool_calls", []) for call in step]
         if trajectory_success:
@@ -171,20 +173,8 @@ class PromptMemoryGenerator(MemoryGenerator):
 
     def summarize_milestone(self, context: dict[str, Any]) -> MilestoneSummary:
         raw = parse_json_object(
-            self.client.complete(MILESTONE_SYSTEM_PROMPT, canonical_json(context))
+            self.client.complete(MILESTONE_PROMPT, canonical_json(context))
         )
-        required = {"stage", "progress", "current_state", "user_goal"}
-        if set(raw) != required:
-            raise ValueError(
-                "Milestone output must contain exactly: " + ", ".join(sorted(required))
-            )
-        if not isinstance(raw["stage"], str):
-            raise ValueError("Milestone field stage must be a string.")
-        for key in ("progress", "current_state", "user_goal"):
-            if not isinstance(raw[key], list) or not all(
-                isinstance(item, str) for item in raw[key]
-            ):
-                raise ValueError(f"Milestone field {key} must be a list of strings.")
         raw["terminal"] = bool(context.get("terminal", False))
         return MilestoneSummary.from_dict(raw)
 
@@ -193,8 +183,28 @@ class PromptMemoryGenerator(MemoryGenerator):
         *,
         trajectory: dict[str, Any], trajectory_success: bool, failure_reason: str | None,
         source_milestone: str, target_milestone: str,
+        reference_trajectories: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        raw = parse_json_object(self.client.complete(TRAJECTORY_WRITER_PROMPT, trajectory_writer_user_prompt({"source_milestone": source_milestone, "target_milestone": target_milestone, "success_or_failure": "success" if trajectory_success else "failure", "trajectory": trajectory, "failure_reason": failure_reason})))
+        references = reference_trajectories or []
+        raw = parse_json_object(
+            self.client.complete(
+                trajectory_writer_system_prompt(
+                    trajectory_success,
+                ),
+                trajectory_writer_user_prompt(
+                    {
+                        "source_milestone": source_milestone,
+                        "target_milestone": target_milestone,
+                        "success_or_failure": (
+                            "success" if trajectory_success else "failure"
+                        ),
+                        "trajectory": trajectory,
+                        "failure_reason": failure_reason,
+                        "reference_trajectories": references,
+                    }
+                ),
+            )
+        )
         return _validate_trajectory_summary(raw)
 
     def merge_tool_summary(self, *, trajectory_summary: dict[str, Any], all_tool_summaries: list[dict[str, Any]], target_edge_id: str) -> dict[str, Any]:

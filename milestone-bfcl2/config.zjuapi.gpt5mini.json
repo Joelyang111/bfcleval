@@ -18,22 +18,23 @@
   "terminal_query": "<END_OF_TASK>",
   "output_root": "artifacts/zjuapi-gpt5mini",
   "graph": {
-    "milestone_match_threshold": 0.82,
-    "cluster_similarity_threshold": 0.72,
+    "milestone_identity_threshold": 0.98,
+    "cluster_similarity_threshold": 0.8,
     "cluster_k": 5,
     "similar_memory_k": 2,
     "insight_search_k": 5,
     "insight_evidence_milestones": 5,
     "insight_trajectory_k": 3,
+    "tool_summary_injection_threshold": 0.85,
     "trajectory_injection_threshold": 0.9,
     "direct_trajectory_limit": 1,
     "failure_retention": 2,
     "small_change_trigger_ratio": 0.6
   },
   "embedding": {
-    "provider": "hash",
-    "model": "sha256-feature-hash-512",
-    "dimensions": 512,
+    "provider": "sentence_transformers",
+    "model": "all-MiniLM-L6-v2",
+    "dimensions": 384,
     "base_url": "https://zjuapi.com/v1",
     "api_key_env": "ZJU_API_KEY",
     "timeout_seconds": 120

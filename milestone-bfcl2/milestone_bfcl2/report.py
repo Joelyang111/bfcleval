@@ -129,7 +129,7 @@ def render_dashboard(result: ExperimentResult, summary: dict[str, Any]) -> str:
   <header class="hero">
     <span class="eyebrow">BFCL · MILESTONE STAGE 2</span>
     <h1>Milestone BFCL2 实验分析</h1>
-    <p>Episode 并发执行 · 批后确定性串行合并 · Baseline 对照</p>
+    <p>Episode 并发执行 · 逐 Turn 在线建图 · 批末 Tool Summary/Cluster/Insight 并行提取 · Baseline 对照</p>
   </header>
   <section>
     <h2>每题概要</h2>
@@ -149,8 +149,8 @@ def render_dashboard(result: ExperimentResult, summary: dict[str, Any]) -> str:
     </div>
   </section>
   <section>
-    <h2>并发批次与串行合并顺序</h2>
-    <div class="table-wrap"><table><thead><tr><th>批次</th><th>模式</th><th>图版本</th><th>确定性合并顺序</th></tr></thead><tbody>{batches}</tbody></table></div>
+    <h2>并发批次与批末派生更新</h2>
+    <div class="table-wrap"><table><thead><tr><th>批次</th><th>模式</th><th>图版本</th><th>Episode（排序展示）</th></tr></thead><tbody>{batches}</tbody></table></div>
   </section>
   <section>
     <h2>逐题分析</h2>
@@ -239,8 +239,8 @@ def _clusters_html(result: ExperimentResult) -> str:
             f"{item.node_id} ({item.similarity:.3f})" for item in (cluster.members if cluster else [])
         )
         cards.append(
-            f'<article class="compact"><strong>{node_id}</strong><span>{_h("; ".join(node.summary.user_goal))}</span>'
-            f'<p>stage: {_h(node.summary.stage)}</p><p>cluster: {_h(members or "未建立")}</p>'
+            f'<article class="compact"><strong>{node_id}</strong><span>{_h(node.summary.user_query)}</span>'
+            f'<p>stage: {_h(node.summary.current_stage)}</p><p>cluster: {_h(members or "未建立")}</p>'
             f'<pre>{_h(node.summary.embedding_text())}</pre></article>'
         )
     return '<div class="compact-grid">' + "".join(cards) + "</div>"
@@ -249,6 +249,7 @@ def _clusters_html(result: ExperimentResult) -> str:
 def _edges_html(result: ExperimentResult) -> str:
     cards = []
     for edge in sorted(result.graph.data.edges.values(), key=lambda item: item.edge_id):
+        destination = edge.destination_node_id or "待成功后确定"
         versions = "".join(
             f'<details><summary>v{version.version} · batch {version.batch_id} · '
             f'{_h("/".join(item.operation for item in version.operations))}</summary>'
@@ -256,7 +257,7 @@ def _edges_html(result: ExperimentResult) -> str:
             for version in edge.versions
         )
         cards.append(
-            f'<article class="compact"><strong>{edge.edge_id}: {edge.source_node_id} → {edge.destination_node_id}</strong>'
+            f'<article class="compact"><strong>{edge.edge_id}: {edge.source_node_id} → {_h(destination)}</strong>'
             f'<p>success={len(edge.success_trajectory_ids)} · failure={len(edge.failure_trajectory_ids)} · support insight={_h(", ".join(edge.supported_insight_ids) or "none")}</p>'
             f'<pre>{_h(edge.text())}</pre>{versions}</article>'
         )
@@ -305,9 +306,20 @@ def _graph_svg(result: ExperimentResult) -> str:
         '<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5ba7ff"/></marker></defs>',
     ]
     for edge in graph.edges.values():
-        if edge.source_node_id not in positions or edge.destination_node_id not in positions:
+        if edge.source_node_id not in positions:
             continue
         sx, sy = positions[edge.source_node_id]
+        if edge.destination_node_id is None:
+            direction = -1 if sx > width - 140 else 1
+            dx, dy = sx + direction * 90, sy + 78
+            parts.append(
+                f'<line x1="{sx+direction*30}" y1="{sy+22}" x2="{dx}" y2="{dy}" '
+                f'stroke="#ffc768" stroke-dasharray="6 5" marker-end="url(#arrow)"/>'
+                f'<text x="{(sx+dx)/2}" y="{(sy+dy)/2-8}" text-anchor="middle">{_h(edge.edge_id)} · pending</text>'
+            )
+            continue
+        if edge.destination_node_id not in positions:
+            continue
         dx, dy = positions[edge.destination_node_id]
         if edge.source_node_id == edge.destination_node_id:
             parts.append(f'<path d="M {sx-22} {sy-28} C {sx-65} {sy-95}, {sx+65} {sy-95}, {sx+22} {sy-28}" fill="none" stroke="#5ba7ff" marker-end="url(#arrow)"/><text x="{sx}" y="{sy-82}" text-anchor="middle">{_h(edge.edge_id)}</text>')
