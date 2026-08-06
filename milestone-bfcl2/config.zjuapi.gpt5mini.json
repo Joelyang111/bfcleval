@@ -1,0 +1,62 @@
+{
+  "bfcl_repo_path": "../berkeley-function-call-leaderboard",
+  "case_ids": [],
+  "case_categories": [
+    "multi_turn_base",
+    "multi_turn_miss_func",
+    "multi_turn_miss_param",
+    "multi_turn_long_context"
+  ],
+  "case_index_start": 0,
+  "case_index_end": 49,
+  "repetitions_per_case": 3,
+  "concurrency": 5,
+  "graph_rebuild_interval": null,
+  "run_baseline": true,
+  "run_stage2": true,
+  "terminate_episode_on_failure": true,
+  "terminal_query": "<END_OF_TASK>",
+  "output_root": "artifacts/zjuapi-gpt5mini",
+  "graph": {
+    "milestone_match_threshold": 0.82,
+    "cluster_similarity_threshold": 0.72,
+    "cluster_k": 5,
+    "similar_memory_k": 2,
+    "insight_search_k": 5,
+    "insight_evidence_milestones": 5,
+    "insight_trajectory_k": 3,
+    "trajectory_injection_threshold": 0.9,
+    "direct_trajectory_limit": 1,
+    "failure_retention": 2,
+    "small_change_trigger_ratio": 0.6
+  },
+  "embedding": {
+    "provider": "hash",
+    "model": "sha256-feature-hash-512",
+    "dimensions": 512,
+    "base_url": "https://zjuapi.com/v1",
+    "api_key_env": "ZJU_API_KEY",
+    "timeout_seconds": 120
+  },
+  "generator": {
+    "provider": "openai_compatible",
+      "model": "gpt-5-mini-2025-08-07",
+    "base_url": "https://zjuapi.com/v1",
+    "api_key_env": "ZJU_API_KEY",
+    "temperature": 0.0,
+    "timeout_seconds": 600,
+    "max_retries": 5
+  },
+  "agent": {
+    "provider": "openai_chat_fc",
+    "model": "gpt-4o-mini-2024-07-18",
+    "base_url": "https://zjuapi.com/v1",
+    "api_key_env": "ZJU_API_KEY",
+    "timeout_seconds": 600,
+    "max_retries": 5,
+    "temperature": 0.001,
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "ollama_num_ctx": 8192,
+    "max_steps_per_turn": 20
+  }
+}

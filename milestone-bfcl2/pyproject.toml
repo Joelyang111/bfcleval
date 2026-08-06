@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "milestone-bfcl2"
+version = "0.1.0"
+description = "Online milestone, trajectory, and insight graph experiments for BFCL"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+milestone-bfcl2 = "milestone_bfcl2.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["milestone_bfcl2*"]
+
