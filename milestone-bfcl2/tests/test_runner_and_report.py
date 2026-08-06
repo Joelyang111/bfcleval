@@ -14,7 +14,7 @@ from helpers import FakeRuntime, QueryEmbedder
 
 
 class RunnerAndReportTests(unittest.TestCase):
-    def test_episode_batch_uses_frozen_snapshot_and_next_query_destination(self) -> None:
+    def test_episode_batch_uses_frozen_snapshot_and_current_turn_goal(self) -> None:
         config = ExperimentConfig(
             case_ids=["fake:case_a", "fake:case_b"],
             repetitions_per_case=2,
@@ -52,8 +52,14 @@ class RunnerAndReportTests(unittest.TestCase):
         )
 
         for item in result.stage2_episodes:
-            self.assertEqual(item.turns[0].destination_summary.user_query, f"user: {item.case_id} alpha turn 1")
-            self.assertEqual(item.turns[-1].destination_summary.user_query, "<END_OF_TASK>")
+            self.assertEqual(
+                item.turns[0].destination_summary.user_goal,
+                [f"user: {item.case_id} alpha turn 0"],
+            )
+            self.assertEqual(
+                item.turns[-1].destination_summary.user_goal,
+                [f"user: {item.case_id} alpha turn 1"],
+            )
             self.assertTrue(item.turns[-1].destination_summary.terminal)
 
         with tempfile.TemporaryDirectory() as temporary:

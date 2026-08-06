@@ -14,19 +14,41 @@ class MilestoneSummary:
     confirmed_progress: str
     terminal: bool = False
 
+    @property
+    def stage(self) -> str:
+        return self.current_stage
+
+    @property
+    def progress(self) -> list[str]:
+        return _summary_list(self.confirmed_progress)
+
+    @property
+    def user_goal(self) -> list[str]:
+        return _summary_list(self.user_query)
+
     def embedding_text(self) -> str:
         return "\n".join(
             [
-                f"User Query: {self.user_query}",
-                f"Current Stage: {self.current_stage}",
-                f"Current State: {self.current_state}",
-                f"Confirmed Progress: {self.confirmed_progress}",
+                f"User Goal: {canonical_json(self.user_goal)}",
+                f"Stage: {self.stage}",
+                f"Current State: {canonical_json(_summary_list(self.current_state))}",
+                f"Progress: {canonical_json(self.progress)}",
                 f"Terminal: {str(self.terminal).lower()}",
             ]
         )
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "MilestoneSummary":
+        # Graph snapshots created before the milestone-schema change retain the
+        # former scalar fields and remain readable.
+        if "stage" in raw:
+            return cls(
+                user_query=_summary_text(raw.get("user_goal", [])),
+                current_stage=str(raw.get("stage", "")),
+                current_state=_summary_text(raw.get("current_state", [])),
+                confirmed_progress=_summary_text(raw.get("progress", [])),
+                terminal=bool(raw.get("terminal", False)),
+            )
         return cls(
             user_query=str(raw.get("user_query", "")),
             current_stage=str(raw.get("current_stage", "")),
@@ -34,6 +56,16 @@ class MilestoneSummary:
             confirmed_progress=str(raw.get("confirmed_progress", "")),
             terminal=bool(raw.get("terminal", False)),
         )
+
+
+def _summary_text(value: Any) -> str:
+    if isinstance(value, list):
+        return "\n".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip()
+
+
+def _summary_list(value: str) -> list[str]:
+    return [item for item in value.split("\n") if item]
 
 
 @dataclass
@@ -82,6 +114,105 @@ class KnowledgePlan:
             contradiction=bool(raw.get("contradiction", False)),
             reason=str(raw.get("reason", "")),
         )
+
+
+@dataclass
+class ToolSummary:
+    """Stage1-compatible, structured procedural memory for one graph edge."""
+
+    key_insights: list[dict[str, Any]] = field(default_factory=list)
+    rules: list[dict[str, Any]] = field(default_factory=list)
+    checklist: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "ToolSummary":
+        raw = raw or {}
+        return cls(
+            key_insights=_normalise_summary_items(raw.get("key_insights", []), "insight"),
+            rules=_normalise_summary_items(raw.get("rules", []), "rule"),
+            checklist=_normalise_summary_items(raw.get("checklist", []), "checklist"),
+        )
+
+
+def _normalise_summary_items(values: Any, kind: str) -> list[dict[str, Any]]:
+    if not isinstance(values, list):
+        return []
+    result: list[dict[str, Any]] = []
+    used: set[int] = set()
+    for raw in values:
+        item = {"content": raw} if isinstance(raw, str) else raw
+        if not isinstance(item, dict):
+            continue
+        if kind == "rule":
+            fields = {key: str(item.get(key, "")).strip() for key in ("condition", "action", "reason")}
+            if not all(fields.values()):
+                continue
+        else:
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            fields = {"content": content}
+        try:
+            item_id = int(item.get("id", len(result) + 1))
+        except (TypeError, ValueError):
+            item_id = len(result) + 1
+        while item_id < 1 or item_id in used:
+            item_id += 1
+        result.append({"id": item_id, **fields})
+        used.add(item_id)
+    return result
+
+
+def apply_tool_summary_update(summary: ToolSummary, update: dict[str, Any]) -> ToolSummary:
+    result = ToolSummary.from_dict(asdict(summary))
+    _apply_summary_operations(result.key_insights, update.get("insight_operations", []), "insight")
+    _apply_summary_operations(result.rules, update.get("rule_operations", []), "rule")
+    _apply_summary_operations(result.checklist, update.get("checklist_operations", []), "checklist")
+    return result
+
+
+def _apply_summary_operations(items: list[dict[str, Any]], operations: Any, kind: str) -> None:
+    if not isinstance(operations, list):
+        return
+    id_key = f"{kind}_id"
+    for operation in operations:
+        if not isinstance(operation, dict):
+            continue
+        name = str(operation.get("operation", "")).upper()
+        if kind == "checklist" and name == "REMOVE":
+            items[:] = [item for item in items if item["content"] != str(operation.get("content", ""))]
+            continue
+        if name == "ADD":
+            if kind == "rule":
+                fields = {key: str(operation.get(key, "")).strip() for key in ("condition", "action", "reason")}
+                if not all(fields.values()) or any(
+                    all(item[key] == fields[key] for key in fields) for item in items
+                ):
+                    continue
+            else:
+                fields = {"content": str(operation.get("content", "")).strip()}
+                if not fields["content"] or any(item["content"] == fields["content"] for item in items):
+                    continue
+            items.append({"id": max((item["id"] for item in items), default=0) + 1, **fields})
+            continue
+        try:
+            item_id = int(operation.get(id_key, 0))
+        except (TypeError, ValueError):
+            continue
+        index = next((i for i, item in enumerate(items) if item["id"] == item_id), None)
+        if index is None:
+            continue
+        if name == "DELETE":
+            del items[index]
+        elif name in {"REFINE", "EDIT"}:
+            if kind == "rule":
+                fields = {key: str(operation.get(key, "")).strip() for key in ("condition", "action", "reason")}
+                if all(fields.values()):
+                    items[index] = {"id": item_id, **fields}
+            else:
+                content = str(operation.get("content", "")).strip()
+                if content:
+                    items[index] = {"id": item_id, "content": content}
 
 
 @dataclass
@@ -168,13 +299,29 @@ class ToolSummaryEdge:
     failure_trajectory_ids: list[str] = field(default_factory=list)
     supported_insight_ids: list[str] = field(default_factory=list)
     versions: list[SummaryVersion] = field(default_factory=list)
+    tool_summary: ToolSummary = field(default_factory=ToolSummary)
 
     def text(self) -> str:
-        return "\n".join(f"- {item.content}" for item in self.items)
+        return canonical_json(asdict(self.tool_summary))
+
+    def refresh_legacy_items(self) -> None:
+        """Keep old graph-level insight code working during the schema migration."""
+        values = [
+            item["content"] for item in self.tool_summary.key_insights
+        ] + [
+            f"When {item['condition']}: {item['action']} Because {item['reason']}"
+            for item in self.tool_summary.rules
+        ]
+        self.items = [KnowledgeItem(f"k{index}", value) for index, value in enumerate(values, 1)]
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ToolSummaryEdge":
-        return cls(
+        summary = ToolSummary.from_dict(raw.get("tool_summary"))
+        if not raw.get("tool_summary"):
+            summary = ToolSummary.from_dict(
+                {"key_insights": [item.get("content", "") for item in raw.get("items", []) if isinstance(item, dict)]}
+            )
+        edge = cls(
             edge_id=str(raw["edge_id"]),
             source_node_id=str(raw["source_node_id"]),
             destination_node_id=str(raw["destination_node_id"]),
@@ -183,7 +330,10 @@ class ToolSummaryEdge:
             failure_trajectory_ids=[str(item) for item in raw.get("failure_trajectory_ids", [])],
             supported_insight_ids=[str(item) for item in raw.get("supported_insight_ids", [])],
             versions=[SummaryVersion.from_dict(item) for item in raw.get("versions", [])],
+            tool_summary=summary,
         )
+        edge.refresh_legacy_items()
+        return edge
 
 
 @dataclass
@@ -538,4 +688,3 @@ def apply_knowledge_operations(
         else:
             raise ValueError(f"Unsupported knowledge operation: {operation.operation}")
     return output
-

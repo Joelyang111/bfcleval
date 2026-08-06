@@ -16,9 +16,15 @@ from .domain import (
 from .llm import OpenAICompatibleChatClient, parse_json_object
 from .prompts import (
     INSIGHT_OPERATIONS_PROMPT,
-    MILESTONE_PROMPT,
+    MILESTONE_SYSTEM_PROMPT,
+    TRAJECTORY_WRITER_PROMPT,
     TOOL_SUMMARY_CHANGE_PROMPT,
-    TOOL_SUMMARY_OPERATIONS_PROMPT,
+    tool_summary_change_user_prompt,
+    tool_summary_merger_system_prompt,
+    tool_summary_merger_user_prompt,
+    tool_summary_verifier_system_prompt,
+    tool_summary_verifier_user_prompt,
+    trajectory_writer_user_prompt,
 )
 from .utils import canonical_json
 
@@ -29,13 +35,39 @@ class MemoryGenerator(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def plan_tool_summary(
+    def write_trajectory_summary(
         self,
         *,
-        existing: list[KnowledgeItem],
-        latest_failure: TrajectoryRecord | None,
-        latest_success: TrajectoryRecord | None,
-        fallback_success: TrajectoryRecord | None,
+        trajectory: dict[str, Any],
+        trajectory_success: bool,
+        failure_reason: str | None,
+        source_milestone: str,
+        target_milestone: str,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def merge_tool_summary(
+        self, *, trajectory_summary: dict[str, Any], all_tool_summaries: list[dict[str, Any]], target_edge_id: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def verify_tool_summary(
+        self, *, trajectory_summary: dict[str, Any], all_tool_summaries: list[dict[str, Any]], target_edge_id: str, changed_items: dict[str, list[dict[str, Any]]]
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def assess_tool_summary_change(
+        self,
+        *,
+        target_edge_id: str,
+        tool_summary_before: dict[str, Any],
+        trajectory_summary: dict[str, Any],
+        merge_update: dict[str, Any],
+        verification_update: dict[str, Any],
+        tool_summary_after: dict[str, Any],
     ) -> KnowledgePlan:
         raise NotImplementedError
 
@@ -53,7 +85,7 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
     """Deterministic provider for tests and orchestration validation."""
 
     def summarize_milestone(self, context: dict[str, Any]) -> MilestoneSummary:
-        query = str(context.get("next_query") or context.get("current_query") or "")
+        query = str(context.get("current_query") or "")
         terminal = bool(context.get("terminal", False))
         progress = str(context.get("confirmed_progress", ""))
         if terminal:
@@ -70,39 +102,44 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
             terminal=terminal,
         )
 
-    def plan_tool_summary(
+    def write_trajectory_summary(
         self,
         *,
-        existing: list[KnowledgeItem],
-        latest_failure: TrajectoryRecord | None,
-        latest_success: TrajectoryRecord | None,
-        fallback_success: TrajectoryRecord | None,
-    ) -> KnowledgePlan:
-        success = latest_success or fallback_success
-        operations: list[KnowledgeOperation] = []
-        existing_text = "\n".join(item.content for item in existing)
-        if success is not None:
-            calls = [call for step in success.tool_calls for call in step]
-            content = (
-                "Use the validated tool sequence "
-                + (", then ".join(calls) if calls else "no tool call")
-                + "; verify the resulting environment before advancing."
-            )
-            if content not in existing_text:
-                operations.append(KnowledgeOperation("ADD", content=content))
-        if latest_failure is not None:
-            error_type = str(latest_failure.bfcl_validation.get("error_type", "failed validation"))
-            content = f"Avoid attempts that lead to {error_type}; check arguments and state before retrying."
-            if content not in existing_text:
-                operations.append(KnowledgeOperation("ADD", content=content))
-        if not operations:
-            operations.append(KnowledgeOperation("KEEP"))
-        contradiction = bool(latest_failure and existing and not success)
+        trajectory: dict[str, Any], trajectory_success: bool, failure_reason: str | None,
+        source_milestone: str, target_milestone: str,
+    ) -> dict[str, Any]:
+        calls = [call for step in trajectory.get("tool_calls", []) for call in step]
+        if trajectory_success:
+            return {"analysis": "Validated trajectory reached the target.", "insights": [], "rules": ([{"condition": "When this milestone transition is required.", "action": f"Use the validated sequence: {', then '.join(calls) or 'no tool call'}; verify the resulting state.", "reason": "Validation confirmed this transition."}] if calls else []), "checklist": ["required resulting environment state is confirmed"]}
+        return {"analysis": failure_reason or "BFCL validation failed.", "insights": [], "rules": [{"condition": "When the required state or result is unconfirmed.", "action": "Avoid advancing; instead verify outcomes and missing prerequisites.", "reason": "Unconfirmed state caused validation failure."}], "checklist": ["required transition prerequisites are confirmed"]}
+
+    def merge_tool_summary(self, *, trajectory_summary: dict[str, Any], all_tool_summaries: list[dict[str, Any]], target_edge_id: str) -> dict[str, Any]:
+        target = next(item for item in all_tool_summaries if item["edge_id"] == target_edge_id)["tool_summary"]
+        existing_insights = {item["content"] for item in target.get("key_insights", [])}
+        existing_rules = {(item["condition"], item["action"], item["reason"]) for item in target.get("rules", [])}
+        existing_checklist = {item["content"] for item in target.get("checklist", [])}
+        return {"target_edge_id": target_edge_id,
+            "insight_operations": [{"operation":"ADD","content":item} for item in trajectory_summary["insights"] if item not in existing_insights],
+            "rule_operations": [{"operation":"ADD", **item} for item in trajectory_summary["rules"] if (item["condition"], item["action"], item["reason"]) not in existing_rules],
+            "checklist_operations": [{"operation":"ADD","content":item} for item in trajectory_summary["checklist"] if item not in existing_checklist]}
+
+    def verify_tool_summary(self, **_: Any) -> dict[str, Any]:
+        return {"target_edge_id": _.get("target_edge_id", ""), "insight_operations": [], "rule_operations": [], "checklist_operations": []}
+
+    def assess_tool_summary_change(self, **payload: Any) -> KnowledgePlan:
+        operations = [
+            item
+            for key in ("insight_operations", "rule_operations", "checklist_operations")
+            for item in payload["merge_update"].get(key, [])
+        ]
+        significant = any(
+            str(item.get("operation", "")).upper() in {"EDIT", "REFINE", "REMOVE", "DELETE"}
+            for item in operations
+        ) or len(operations) >= 3
         return KnowledgePlan(
-            operations=operations,
-            significant_change=contradiction,
-            contradiction=contradiction,
-            reason="Rule provider merged the latest validated and failed evidence.",
+            significant_change=significant,
+            contradiction=any(str(item.get("operation", "")).upper() in {"EDIT", "REMOVE"} for item in operations),
+            reason="Rule-based materiality assessment of Tool Summary operations.",
         )
 
     def plan_insight(
@@ -134,48 +171,73 @@ class PromptMemoryGenerator(MemoryGenerator):
 
     def summarize_milestone(self, context: dict[str, Any]) -> MilestoneSummary:
         raw = parse_json_object(
-            self.client.complete(MILESTONE_PROMPT, canonical_json(context))
+            self.client.complete(MILESTONE_SYSTEM_PROMPT, canonical_json(context))
         )
+        required = {"stage", "progress", "current_state", "user_goal"}
+        if set(raw) != required:
+            raise ValueError(
+                "Milestone output must contain exactly: " + ", ".join(sorted(required))
+            )
+        if not isinstance(raw["stage"], str):
+            raise ValueError("Milestone field stage must be a string.")
+        for key in ("progress", "current_state", "user_goal"):
+            if not isinstance(raw[key], list) or not all(
+                isinstance(item, str) for item in raw[key]
+            ):
+                raise ValueError(f"Milestone field {key} must be a list of strings.")
+        raw["terminal"] = bool(context.get("terminal", False))
         return MilestoneSummary.from_dict(raw)
 
-    def plan_tool_summary(
+    def write_trajectory_summary(
         self,
         *,
-        existing: list[KnowledgeItem],
-        latest_failure: TrajectoryRecord | None,
-        latest_success: TrajectoryRecord | None,
-        fallback_success: TrajectoryRecord | None,
+        trajectory: dict[str, Any], trajectory_success: bool, failure_reason: str | None,
+        source_milestone: str, target_milestone: str,
+    ) -> dict[str, Any]:
+        raw = parse_json_object(self.client.complete(TRAJECTORY_WRITER_PROMPT, trajectory_writer_user_prompt({"source_milestone": source_milestone, "target_milestone": target_milestone, "success_or_failure": "success" if trajectory_success else "failure", "trajectory": trajectory, "failure_reason": failure_reason})))
+        return _validate_trajectory_summary(raw)
+
+    def merge_tool_summary(self, *, trajectory_summary: dict[str, Any], all_tool_summaries: list[dict[str, Any]], target_edge_id: str) -> dict[str, Any]:
+        raw = parse_json_object(self.client.complete(tool_summary_merger_system_prompt(all_tool_summaries), tool_summary_merger_user_prompt({"target_edge_id": target_edge_id, "trajectory_summary": trajectory_summary})))
+        return _validate_tool_summary_update(raw, target_edge_id)
+
+    def verify_tool_summary(self, *, trajectory_summary: dict[str, Any], all_tool_summaries: list[dict[str, Any]], target_edge_id: str, changed_items: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+        raw = parse_json_object(self.client.complete(tool_summary_verifier_system_prompt(all_tool_summaries), tool_summary_verifier_user_prompt({"target_edge_id": target_edge_id, "trajectory_summary": trajectory_summary, "changed_items": changed_items})))
+        return _validate_tool_summary_update(raw, target_edge_id, delete_only=True)
+
+    def assess_tool_summary_change(
+        self,
+        *,
+        target_edge_id: str,
+        tool_summary_before: dict[str, Any],
+        trajectory_summary: dict[str, Any],
+        merge_update: dict[str, Any],
+        verification_update: dict[str, Any],
+        tool_summary_after: dict[str, Any],
     ) -> KnowledgePlan:
-        payload = {
-            "existing_items": [item.__dict__ for item in existing],
-            "latest_failure": latest_failure.compact_text() if latest_failure else None,
-            "latest_success": latest_success.compact_text() if latest_success else None,
-            "fallback_similar_success": fallback_success.compact_text() if fallback_success else None,
-        }
-        operation_raw = parse_json_object(
-            self.client.complete(TOOL_SUMMARY_OPERATIONS_PROMPT, canonical_json(payload))
-        )
-        operations = [
-            KnowledgeOperation.from_dict(item)
-            for item in operation_raw.get("operations", [])
-        ] or [KnowledgeOperation("KEEP")]
-        change_raw = parse_json_object(
+        raw = parse_json_object(
             self.client.complete(
                 TOOL_SUMMARY_CHANGE_PROMPT,
-                canonical_json(
+                tool_summary_change_user_prompt(
                     {
-                        "old_items": payload["existing_items"],
-                        "proposed_operations": [item.__dict__ for item in operations],
-                        "evidence": payload,
+                        "target_edge_id": target_edge_id,
+                        "tool_summary_before": tool_summary_before,
+                        "trajectory_summary": trajectory_summary,
+                        "merge_update": merge_update,
+                        "verification_update": verification_update,
+                        "tool_summary_after": tool_summary_after,
                     }
                 ),
             )
         )
+        if set(raw) != {"significant_change", "contradiction", "reason"}:
+            raise ValueError("Invalid Tool Summary change assessment schema.")
+        if not isinstance(raw["significant_change"], bool) or not isinstance(raw["contradiction"], bool) or not isinstance(raw["reason"], str):
+            raise ValueError("Invalid Tool Summary change assessment types.")
         return KnowledgePlan(
-            operations=operations,
-            significant_change=bool(change_raw.get("significant_change", False)),
-            contradiction=bool(change_raw.get("contradiction", False)),
-            reason=str(change_raw.get("reason") or operation_raw.get("reason", "")),
+            significant_change=raw["significant_change"],
+            contradiction=raw["contradiction"],
+            reason=raw["reason"].strip(),
         )
 
     def plan_insight(
@@ -195,7 +257,61 @@ class PromptMemoryGenerator(MemoryGenerator):
                 ),
             )
         )
-        return KnowledgePlan.from_dict(raw)
+        return _validate_insight_plan(raw)
+
+
+def _validate_trajectory_summary(raw: dict[str, Any]) -> dict[str, Any]:
+    required = {"analysis", "insights", "rules", "checklist"}
+    if set(raw) != required or not isinstance(raw["analysis"], str):
+        raise ValueError("Invalid trajectory summary schema.")
+    if not all(isinstance(raw[key], list) for key in required - {"analysis"}):
+        raise ValueError("Trajectory summary collections must be arrays.")
+    if not all(isinstance(item, str) for key in ("insights", "checklist") for item in raw[key]):
+        raise ValueError("Trajectory insights and checklist must contain strings.")
+    if not all(isinstance(item, dict) and all(isinstance(item.get(key), str) and item[key] for key in ("condition", "action", "reason")) for item in raw["rules"]):
+        raise ValueError("Trajectory rules must contain condition, action, and reason.")
+    return raw
+
+
+def _validate_insight_plan(raw: dict[str, Any]) -> KnowledgePlan:
+    if set(raw) != {"operations", "reason"} or not isinstance(raw["operations"], list) or not isinstance(raw["reason"], str):
+        raise ValueError("Invalid Insight update schema.")
+    operations: list[KnowledgeOperation] = []
+    for item in raw["operations"]:
+        if not isinstance(item, dict):
+            raise ValueError("Insight operation must be an object.")
+        operation = str(item.get("operation", "")).upper()
+        if operation == "KEEP":
+            if set(item) != {"operation"}:
+                raise ValueError("KEEP must not include additional Insight fields.")
+            operations.append(KnowledgeOperation("KEEP"))
+        elif operation == "ADD":
+            if set(item) != {"operation", "content"} or not isinstance(item["content"], str) or not item["content"].strip():
+                raise ValueError("Invalid Insight ADD operation.")
+            operations.append(KnowledgeOperation("ADD", content=item["content"].strip()))
+        elif operation in {"EDIT", "DELETE"}:
+            required = {"operation", "item_id"} | ({"content"} if operation == "EDIT" else set())
+            if set(item) != required or not isinstance(item["item_id"], str) or not item["item_id"]:
+                raise ValueError(f"Invalid Insight {operation} operation.")
+            if operation == "EDIT" and (not isinstance(item["content"], str) or not item["content"].strip()):
+                raise ValueError("Insight EDIT content must be non-empty.")
+            operations.append(KnowledgeOperation(operation, item_id=item["item_id"], content=item.get("content", "").strip()))
+        else:
+            raise ValueError(f"Unsupported Insight operation: {operation}")
+    return KnowledgePlan(operations=operations or [KnowledgeOperation("KEEP")], reason=raw["reason"].strip())
+
+
+def _validate_tool_summary_update(raw: dict[str, Any], target_edge_id: str, *, delete_only: bool = False) -> dict[str, Any]:
+    required = {"target_edge_id", "insight_operations", "rule_operations", "checklist_operations"}
+    if set(raw) != required or raw["target_edge_id"] != target_edge_id:
+        raise ValueError("Invalid Tool Summary update target or schema.")
+    if not all(isinstance(raw[key], list) for key in required - {"target_edge_id"}):
+        raise ValueError("Tool Summary operations must be arrays.")
+    if delete_only:
+        for key in ("insight_operations", "rule_operations", "checklist_operations"):
+            if any(str(item.get("operation", "")).upper() != "DELETE" for item in raw[key] if isinstance(item, dict)):
+                raise ValueError("Tool Summary verifier may only return DELETE operations.")
+    return raw
 
 
 def build_generator(config: GeneratorConfig) -> MemoryGenerator:
@@ -213,4 +329,3 @@ def build_generator(config: GeneratorConfig) -> MemoryGenerator:
             )
         )
     raise ValueError(f"Unknown generator provider: {config.provider}")
-

@@ -16,7 +16,7 @@ from .generator import MemoryGenerator, RuleBasedMemoryGenerator
 from .graph import GraphStore
 from .retrieval import MemoryRetriever
 from .updater import SerialGraphUpdater
-from .utils import canonical_json, flatten_query, redact
+from .utils import flatten_query, redact
 
 
 @dataclass(frozen=True)
@@ -73,7 +73,8 @@ class EpisodeWorker:
         retriever = MemoryRetriever(self.graph_snapshot)
         turns: list[TurnExecution] = []
         current_summary: MilestoneSummary | None = None
-        confirmed_progress: list[str] = []
+        milestone_history: list[MilestoneSummary] = []
+        query_history: list[str] = []
 
         for turn_index in range(self.runtime.turn_count(case)):
             prepared = session.prepare_turn(turn_index)
@@ -84,13 +85,14 @@ class EpisodeWorker:
                     job.mode,
                     {
                         "current_query": current_query,
-                        "next_query": current_query,
                         "current_state": state_before,
                         "confirmed_progress": "No progress has been confirmed yet.",
-                        "previous_milestone": None,
+                        "historical_milestones": [],
+                        "previous_queries": [],
                         "terminal": False,
                     }
                 )
+                milestone_history.append(current_summary)
 
             injection = (
                 retriever.retrieve(current_summary)
@@ -116,13 +118,6 @@ class EpisodeWorker:
             state_after = redact(session.model_state())
             if success:
                 session.commit_model_turn(output.result_steps)
-                confirmed_progress.append(
-                    self._progress_text(
-                        current_query=current_query,
-                        tool_calls=output.call_steps,
-                        tool_results=output.result_steps,
-                    )
-                )
 
             terminal = turn_index + 1 >= self.runtime.turn_count(case)
             next_messages = (
@@ -130,31 +125,24 @@ class EpisodeWorker:
                 if terminal
                 else self.runtime.turn_messages(case, turn_index + 1)
             )
-            next_query = (
-                self.config.terminal_query
-                if terminal
-                else flatten_query(next_messages)
-            )
             destination = None
             if success:
                 destination = self._summarize_boundary(
                     job.mode,
                     {
                         "current_query": current_query,
-                        "next_query": next_query,
                         "current_state": state_after,
-                        "confirmed_progress": "\n".join(confirmed_progress),
-                        "previous_milestone": current_summary.embedding_text(),
-                        "completed_tool_calls": output.call_steps,
-                        "completed_tool_results": output.result_steps,
-                        "bfcl_validation": validation,
+                        "historical_milestones": [
+                            self._milestone_payload(item)
+                            for item in milestone_history
+                        ],
+                        "previous_queries": query_history[-8:],
                         "terminal": terminal,
                     }
                 )
-                if destination.user_query != next_query or destination.terminal != terminal:
-                    # The boundary contract is enforced even for a misbehaving LLM.
+                if destination.terminal != terminal:
                     destination = MilestoneSummary(
-                        user_query=next_query,
+                        user_query=destination.user_query,
                         current_stage=destination.current_stage,
                         current_state=destination.current_state,
                         confirmed_progress=destination.confirmed_progress,
@@ -187,6 +175,8 @@ class EpisodeWorker:
                 break
             if destination is not None:
                 current_summary = destination
+                milestone_history.append(destination)
+                query_history.append(current_query)
 
         episode_success = (
             len(turns) == self.runtime.turn_count(case)
@@ -205,19 +195,13 @@ class EpisodeWorker:
         )
 
     @staticmethod
-    def _progress_text(
-        *,
-        current_query: str,
-        tool_calls: list[list[str]],
-        tool_results: list[list[str]],
-    ) -> str:
-        return canonical_json(
-            {
-                "completed_query": current_query,
-                "validated_tool_calls": tool_calls,
-                "observed_results": tool_results,
-            }
-        )
+    def _milestone_payload(summary: MilestoneSummary) -> dict[str, Any]:
+        return {
+            "stage": summary.stage,
+            "progress": summary.progress,
+            "current_state": summary.current_state.split("\n"),
+            "user_goal": summary.user_goal,
+        }
 
 
 class ExperimentRunner:

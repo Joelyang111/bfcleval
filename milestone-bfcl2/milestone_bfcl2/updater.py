@@ -9,9 +9,11 @@ from .domain import (
     InsightVersion,
     KnowledgeOperation,
     SummaryVersion,
+    ToolSummary,
     ToolSummaryEdge,
     TrajectoryRecord,
     apply_knowledge_operations,
+    apply_tool_summary_update,
 )
 from .generator import MemoryGenerator, RuleBasedMemoryGenerator
 from .graph import GraphStore
@@ -244,38 +246,90 @@ class SerialGraphUpdater:
         batch_id: int,
         dirty_insights: set[str],
     ) -> None:
-        latest_failure = self._latest_trajectory(edge.failure_trajectory_ids)
-        latest_success = self._latest_trajectory(edge.success_trajectory_ids)
-        fallback = None if latest_success else self._fallback_success(edge)
+        source = self.graph.data.nodes[edge.source_node_id].summary.embedding_text()
+        target = self.graph.data.nodes[edge.destination_node_id].summary.embedding_text()
+        trajectory = asdict(current)
+        failure_reason = None if current.success else str(
+            current.bfcl_validation.get("error_type") or current.bfcl_validation.get("message") or "BFCL validation failed."
+        )
         try:
-            plan = self.generator.plan_tool_summary(
-                existing=edge.items,
-                latest_failure=latest_failure,
-                latest_success=latest_success,
-                fallback_success=fallback,
+            candidate = self.generator.write_trajectory_summary(
+                trajectory=trajectory,
+                trajectory_success=current.success,
+                failure_reason=failure_reason,
+                source_milestone=source,
+                target_milestone=target,
+            )
+            update = self.generator.merge_tool_summary(
+                trajectory_summary=candidate,
+                all_tool_summaries=self._all_tool_summaries(edge),
+                target_edge_id=edge.edge_id,
             )
         except Exception as exc:
             # A malformed or transient extraction response must not discard an
             # otherwise completed serial batch.  Preserve the evidence with a
             # deterministic local plan and make the fallback visible in the
             # version/event reason.
-            plan = self.fallback_generator.plan_tool_summary(
-                existing=edge.items,
-                latest_failure=latest_failure,
-                latest_success=latest_success,
-                fallback_success=fallback,
+            candidate = self.fallback_generator.write_trajectory_summary(
+                trajectory=trajectory,
+                trajectory_success=current.success,
+                failure_reason=failure_reason,
+                source_milestone=source,
+                target_milestone=target,
             )
-            plan.reason = f"Fallback after generator error: {type(exc).__name__}: {exc}"
-        edge.items = apply_knowledge_operations(edge.items, plan.operations)
+            update = self.fallback_generator.merge_tool_summary(
+                trajectory_summary=candidate,
+                all_tool_summaries=self._all_tool_summaries(edge),
+                target_edge_id=edge.edge_id,
+            )
+            fallback_reason = f"Fallback after generator error: {type(exc).__name__}: {exc}"
+        else:
+            fallback_reason = ""
+        before = ToolSummary.from_dict(asdict(edge.tool_summary))
+        edge.tool_summary = apply_tool_summary_update(before, update)
+        changed_items = self._changed_items(before, edge.tool_summary)
+        verification_update = {"target_edge_id": edge.edge_id, "insight_operations": [], "rule_operations": [], "checklist_operations": []}
+        if any(changed_items.values()):
+            try:
+                verification_update = self.generator.verify_tool_summary(
+                    trajectory_summary=candidate,
+                    all_tool_summaries=self._all_tool_summaries(edge),
+                    target_edge_id=edge.edge_id,
+                    changed_items=changed_items,
+                )
+                edge.tool_summary = apply_tool_summary_update(edge.tool_summary, verification_update)
+            except Exception as exc:
+                fallback_reason = (fallback_reason + "; " if fallback_reason else "") + f"Verifier fallback: {type(exc).__name__}: {exc}"
+        edge.refresh_legacy_items()
+        try:
+            change_plan = self.generator.assess_tool_summary_change(
+                target_edge_id=edge.edge_id,
+                tool_summary_before=asdict(before),
+                trajectory_summary=candidate,
+                merge_update=update,
+                verification_update=verification_update,
+                tool_summary_after=asdict(edge.tool_summary),
+            )
+        except Exception as exc:
+            change_plan = self.fallback_generator.assess_tool_summary_change(
+                target_edge_id=edge.edge_id,
+                tool_summary_before=asdict(before),
+                trajectory_summary=candidate,
+                merge_update=update,
+                verification_update=verification_update,
+                tool_summary_after=asdict(edge.tool_summary),
+            )
+            fallback_reason = (fallback_reason + "; " if fallback_reason else "") + f"Change assessment fallback: {type(exc).__name__}: {exc}"
+        significant_change = change_plan.significant_change
         edge.versions.append(
             SummaryVersion(
                 version=len(edge.versions) + 1,
                 batch_id=batch_id,
                 trajectory_id=current.trajectory_id,
-                operations=plan.operations,
-                significant_change=plan.significant_change,
-                contradiction=plan.contradiction,
-                reason=plan.reason,
+                operations=[],
+                significant_change=significant_change,
+                contradiction=change_plan.contradiction,
+                reason=(fallback_reason + "; " if fallback_reason else "") + change_plan.reason,
                 items_after=[type(item)(item.item_id, item.content) for item in edge.items],
             )
         )
@@ -286,21 +340,46 @@ class SerialGraphUpdater:
             event_type="TOOL_SUMMARY_UPDATED",
             target_id=edge.edge_id,
             detail={
-                "operations": [asdict(item) for item in plan.operations],
-                "significant_change": plan.significant_change,
-                "contradiction": plan.contradiction,
-                "reason": plan.reason,
+                "trajectory_summary": candidate,
+                "merge_update": update,
+                "verification_update": verification_update,
+                "changed_items": changed_items,
+                "significant_change": significant_change,
+                "contradiction": change_plan.contradiction,
+                "reason": change_plan.reason,
             },
         )
         for insight_id in edge.supported_insight_ids:
             insight = self.graph.data.insights.get(insight_id)
             if insight is None:
                 continue
-            if plan.significant_change or plan.contradiction:
+            if change_plan.significant_change or change_plan.contradiction:
                 insight.major_change_pending = True
             else:
                 insight.small_change_count += 1
             dirty_insights.add(insight_id)
+
+    def _all_tool_summaries(self, target: ToolSummaryEdge) -> list[dict]:
+        return [
+            {
+                "edge_id": edge.edge_id,
+                "tool_summary": asdict(
+                    target.tool_summary if edge.edge_id == target.edge_id else edge.tool_summary
+                ),
+            }
+            for edge in sorted(self.graph.data.edges.values(), key=lambda item: item.edge_id)
+        ]
+
+    @staticmethod
+    def _changed_items(before: ToolSummary, after: ToolSummary) -> dict[str, list[dict]]:
+        def changed(old: list[dict], new: list[dict], id_key: str) -> list[dict]:
+            old_by_id = {item["id"]: item for item in old}
+            return [{id_key: item["id"], **item} for item in new if old_by_id.get(item["id"]) != item]
+        return {
+            "insights": changed(before.key_insights, after.key_insights, "insight_id"),
+            "rules": changed(before.rules, after.rules, "rule_id"),
+            "checklist": changed(before.checklist, after.checklist, "checklist_id"),
+        }
 
     def _latest_trajectory(self, ids: list[str]) -> TrajectoryRecord | None:
         for trajectory_id in reversed(ids):
@@ -383,7 +462,10 @@ class SerialGraphUpdater:
             "owner_node_id": owner_node_id,
             "cluster": [asdict(item) for item in cluster.members],
             "tool_summaries": [
-                {"edge_id": edge.edge_id, "summary": edge.text()}
+                {
+                    "edge_id": edge.edge_id,
+                    "tool_summary": asdict(edge.tool_summary),
+                }
                 for edge in supported_edges
             ],
             "trajectories": trajectories,
