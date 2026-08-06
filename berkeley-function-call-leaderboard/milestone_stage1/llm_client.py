@@ -62,7 +62,12 @@ class OpenAICompatibleChatClient(ChatClient):
                         response.read().decode("utf-8")
                     )
                 return str(result["choices"][0]["message"]["content"])
-            except (urllib.error.URLError, urllib.error.HTTPError, KeyError) as exc:
+            except (
+                TimeoutError,
+                urllib.error.URLError,
+                urllib.error.HTTPError,
+                KeyError,
+            ) as exc:
                 last_error = exc
                 if attempt + 1 < self.max_retries:
                     time.sleep(2**attempt)

@@ -10,8 +10,8 @@ from .utils import atomic_write_text
 
 @dataclass
 class GraphConfig:
-    milestone_match_threshold: float = 0.82
-    cluster_similarity_threshold: float = 0.72
+    milestone_match_threshold: float = 0.95
+    cluster_similarity_threshold: float = 0.80
     cluster_k: int = 5
     similar_memory_k: int = 2
     insight_search_k: int = 5
@@ -38,9 +38,9 @@ class GraphConfig:
 
 @dataclass
 class EmbeddingConfig:
-    provider: str = "hash"
-    model: str = "text-embedding-3-small"
-    dimensions: int = 512
+    provider: str = "sentence_transformers"
+    model: str = "all-MiniLM-L6-v2"
+    dimensions: int = 384
     base_url: str = "https://api.openai.com/v1"
     api_key_env: str = "OPENAI_API_KEY"
     timeout_seconds: int = 120

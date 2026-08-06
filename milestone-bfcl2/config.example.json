@@ -12,8 +12,8 @@
   "terminal_query": "<END_OF_TASK>",
   "output_root": "artifacts",
   "graph": {
-    "milestone_match_threshold": 0.82,
-    "cluster_similarity_threshold": 0.72,
+    "milestone_match_threshold": 0.95,
+    "cluster_similarity_threshold": 0.8,
     "cluster_k": 5,
     "similar_memory_k": 2,
     "insight_search_k": 5,
@@ -25,9 +25,9 @@
     "small_change_trigger_ratio": 0.6
   },
   "embedding": {
-    "provider": "hash",
-    "model": "text-embedding-3-small",
-    "dimensions": 512,
+    "provider": "sentence_transformers",
+    "model": "all-MiniLM-L6-v2",
+    "dimensions": 384,
     "base_url": "https://api.openai.com/v1",
     "api_key_env": "OPENAI_API_KEY",
     "timeout_seconds": 120

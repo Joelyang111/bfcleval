@@ -58,7 +58,7 @@ cd milestone-bfcl2
 
 - `agent.provider=gt`：用 BFCL ground truth 验证整个流程；
 - `generator.provider=rule`：不调用外部 LLM；
-- `embedding.provider=hash`：不调用外部 embedding API。
+- `embedding.provider=sentence_transformers`：本地使用 `all-MiniLM-L6-v2`，不调用外部 embedding API。
 
 真实实验可把 agent 改为 `model`，把 generator/embedding 改成 `openai_compatible`，并通过相应 `api_key_env` 提供密钥。
 
