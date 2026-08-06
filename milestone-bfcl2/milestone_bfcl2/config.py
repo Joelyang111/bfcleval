@@ -97,6 +97,9 @@ class ExperimentConfig:
     graph_rebuild_interval: int | None = None
     run_baseline: bool = True
     run_stage2: bool = True
+    # Kept only so old config files remain readable.  Stage-2 follows BFCL's
+    # generate-first, score-afterward workflow and does not stop on an online
+    # checker diagnostic.
     terminate_episode_on_failure: bool = True
     terminal_query: str = "<END_OF_TASK>"
     output_root: str = "artifacts"

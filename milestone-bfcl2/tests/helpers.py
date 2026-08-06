@@ -68,9 +68,19 @@ class FakeCase:
 
 
 class FakeSession:
-    def __init__(self, case: FakeCase):
+    def __init__(
+        self,
+        case: FakeCase,
+        *,
+        prefix_failure_turn: int | None = None,
+        allow_empty_calls: bool = False,
+    ):
         self.case = case
         self.state = {"completed": 0}
+        self.prefix_failure_turn = prefix_failure_turn
+        self.allow_empty_calls = allow_empty_calls
+        self.prefix_trajectories: list[list[list[list[str]]]] = []
+        self.final_trajectory: list[list[list[str]]] | None = None
 
     def model_state(self) -> dict[str, Any]:
         return dict(self.state)
@@ -83,29 +93,54 @@ class FakeSession:
             functions=[{"name": "advance"}],
         )
 
-    def execute_gt_turn(self, turn_index: int) -> list[str]:
-        return [f"ok-{turn_index}"]
-
     def execute_model_step(self, calls: list[str]) -> list[str]:
         self.state["completed"] += 1
         return [f"ok-{self.state['completed'] - 1}"]
 
-    def validate_turn(self, turn_index, call_steps, result_steps, gt_outputs):
-        return {"valid": bool(call_steps), "turn_index": turn_index}
+    def official_validate_prefix(self, trajectory, model_name):
+        del model_name
+        self.prefix_trajectories.append(trajectory)
+        current_turn = len(trajectory) - 1
+        return {
+            "valid": (bool(trajectory[-1]) or self.allow_empty_calls)
+            and current_turn != self.prefix_failure_turn,
+            "turn_index": current_turn,
+        }
 
-    def commit_model_turn(self, result_steps):
-        return None
+    def official_validate_episode(self, trajectory, model_name, *, force_terminated=False):
+        del model_name
+        self.final_trajectory = trajectory
+        return {
+            "valid": not force_terminated
+            and len(trajectory) == self.case.turn_count
+            and (self.allow_empty_calls or all(turn for turn in trajectory)),
+        }
 
 
 class FakeRuntime:
-    def __init__(self, turn_count: int = 2):
+    def __init__(
+        self,
+        turn_count: int = 2,
+        *,
+        prefix_failure_turn: int | None = None,
+        allow_empty_calls: bool = False,
+    ):
         self.fake_turn_count = turn_count
+        self.prefix_failure_turn = prefix_failure_turn
+        self.allow_empty_calls = allow_empty_calls
+        self.sessions: list[FakeSession] = []
 
     def load_case(self, selector: str) -> FakeCase:
         return FakeCase(selector, self.fake_turn_count)
 
     def create_session(self, case: FakeCase) -> FakeSession:
-        return FakeSession(case)
+        session = FakeSession(
+            case,
+            prefix_failure_turn=self.prefix_failure_turn,
+            allow_empty_calls=self.allow_empty_calls,
+        )
+        self.sessions.append(session)
+        return session
 
     def build_agent(self, case, config):
         return FakeAgent()

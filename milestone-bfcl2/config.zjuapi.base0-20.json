@@ -44,7 +44,7 @@
     "max_retries": 5
   },
   "agent": {
-    "provider": "openai_chat_fc",
+    "provider": "openai_chat_prompt",
     "model": "gpt-4o-mini-2024-07-18",
     "base_url": "https://zjuapi.com/v1",
     "api_key_env": "ZJU_API_KEY",

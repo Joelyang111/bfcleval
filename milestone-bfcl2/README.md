@@ -2,6 +2,18 @@
 
 这是按 `milestone-stage2` 说明重新设计的独立实现。Stage 1 不是本项目的代码骨架；仅复用它已经验证过的 BFCL case/session 和模型调用适配层。图结构、逐 turn 在线建图、检索、cluster、insight、并发调度和报告均由本项目重新实现。
 
+## 官方 BFCL 计分对齐
+
+Stage 2 不再使用 Stage 1 的自定义 `validate_turn` 计分。每个 episode 先生成
+完整调用轨迹，再直接交给上游
+`bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker` 重放评分；
+`summary.json` 和 dashboard 中的正确率只使用这个最终 verdict。
+
+逐 turn 的图诊断同样调用该官方 checker 重放当前前缀，不会额外加入空 GT turn、
+函数缺失或参数缺失的自定义判错规则。即使中间前缀失败，Stage 2 仍会继续生成后续
+turn；只有 BFCL 意义上的 force termination（步数耗尽、请求失败等）才会提前结束并
+使该 entry 失败。`terminate_episode_on_failure` 为读取历史配置而保留，不再改变评分流程。
+
 ## 核心语义
 
 - milestone 表示一个 turn 边界上的 `env + next query + confirmed progress`。

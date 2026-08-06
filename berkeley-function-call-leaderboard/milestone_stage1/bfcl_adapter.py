@@ -5,7 +5,7 @@ import importlib
 import inspect
 import json
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from bfcl_eval.constants.executable_backend_config import (
     STATELESS_CLASSES,
 )
 from bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker import (
+    multi_turn_checker,
     response_checker,
     state_checker,
 )
@@ -65,6 +66,7 @@ class PreparedTurn:
     messages: list[dict[str, Any]]
     functions: list[dict[str, Any]]
     available_function_names: list[str]
+    supplemented_functions: list[dict[str, Any]] = field(default_factory=list)
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -253,8 +255,10 @@ class BFCLSession:
         self._prepared_turns.add(turn_index)
         messages = deepcopy(self.case.entry["question"][turn_index])
         holdouts = self.case.entry.get("missed_function", {})
+        supplemented_functions: list[dict[str, Any]] = []
         if str(turn_index) in holdouts:
-            self.functions.extend(deepcopy(holdouts[str(turn_index)]))
+            supplemented_functions = deepcopy(holdouts[str(turn_index)])
+            self.functions.extend(supplemented_functions)
             if not messages:
                 messages = [
                     {
@@ -269,6 +273,7 @@ class BFCLSession:
             available_function_names=sorted(
                 str(item["name"]) for item in self.functions
             ),
+            supplemented_functions=supplemented_functions,
         )
 
     def execute_model_step(self, calls: list[str]) -> list[str]:
@@ -364,6 +369,62 @@ class BFCLSession:
             self.all_model_outputs + flat_results, gt_outputs, turn_index
         )
         return canonicalize(response_result)
+
+    def official_validate_prefix(
+        self,
+        model_call_steps_by_turn: list[list[list[str]]],
+        model_name: str,
+    ) -> dict[str, Any]:
+        """Replay a generated prefix through BFCL's upstream checker.
+
+        This is for Stage-2's online graph diagnostics only.  It intentionally
+        uses the original checker rather than the Stage-1 ``validate_turn``
+        helper, whose empty-turn rule is not part of the upstream evaluation
+        path.
+        """
+
+        turn_count = len(model_call_steps_by_turn)
+        if turn_count > self.case.turn_count:
+            raise ValueError("Model trajectory has more turns than the BFCL case.")
+        return canonicalize(
+            multi_turn_checker(
+                model_call_steps_by_turn,
+                self.case.answer["ground_truth"][:turn_count],
+                self.case.entry,
+                self.case.category,
+                model_name,
+            )
+        )
+
+    def official_validate_episode(
+        self,
+        model_call_steps_by_turn: list[list[list[str]]],
+        model_name: str,
+        *,
+        force_terminated: bool = False,
+    ) -> dict[str, Any]:
+        """Mirror ``eval_runner`` and delegate final scoring to BFCL itself."""
+
+        expected_turns = self.case.turn_count
+        if force_terminated or len(model_call_steps_by_turn) != expected_turns:
+            return {
+                "valid": False,
+                "error_message": [
+                    "Model was force-terminated during inference phase. The "
+                    f"length of the model result turns ({len(model_call_steps_by_turn)}) "
+                    f"does not match the length of the ground truth turns ({expected_turns})."
+                ],
+                "error_type": "multi_turn:force_terminated",
+            }
+        return canonicalize(
+            multi_turn_checker(
+                model_call_steps_by_turn,
+                self.case.answer["ground_truth"],
+                self.case.entry,
+                self.case.category,
+                model_name,
+            )
+        )
 
 
 def observation_query_text(messages: list[dict[str, Any]]) -> str:

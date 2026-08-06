@@ -81,7 +81,9 @@ Generate a Best-Practice Rule with:
 - action: a concise imperative instruction describing the concrete operation, argument constraint, ordering, result handling, or verification step;
 - reason: why the action improves correctness, reliability, or efficiency.
 
-Generate an Insight only when the Winning Move supports a broader principle that is not already expressed by the Rule. Add checklist items only for observable conditions confirmed before the target milestone was achieved. In the analysis, briefly state why the trajectory succeeded and identify the Winning Move."""
+Generate an Insight only when the Winning Move supports a broader principle that is not already expressed by the Rule. Add checklist items only for observable conditions confirmed before the target milestone was achieved. In the analysis, briefly state why the trajectory succeeded and identify the Winning Move.
+
+If the successful trajectory has no tool calls, abstention is the Winning Move. Infer only from the user query, assistant response, and official BFCL validation whether the model correctly waited for a missing parameter or for a newly supplied function. Write a rule that explicitly says not to guess parameters or invent tool calls, to clearly request/explain the missing prerequisite, and to wait for the next user turn. Do not claim that any environment change occurred."""
 
 
 TRAJECTORY_WRITER_FAILURE_PROMPT = """The primary trajectory is a failed trajectory from the current task. The reference trajectories, if present, are successful trajectories from other similar milestones or tasks.

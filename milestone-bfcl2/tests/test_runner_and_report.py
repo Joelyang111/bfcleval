@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from milestone_bfcl2.config import ExperimentConfig, GraphConfig
 from milestone_bfcl2.generator import RuleBasedMemoryGenerator
@@ -105,6 +106,79 @@ class RunnerAndReportTests(unittest.TestCase):
             {"graph": {"milestone_match_threshold": 0.97}}
         )
         self.assertEqual(migrated.graph.milestone_identity_threshold, 0.97)
+
+    def test_official_final_score_does_not_truncate_after_bad_prefix(self) -> None:
+        config = ExperimentConfig(
+            case_ids=["fake:case_a"],
+            run_stage2=False,
+            terminate_episode_on_failure=True,
+        )
+        graph = GraphStore.create(QueryEmbedder(), config.graph)
+        runtime = FakeRuntime(turn_count=2, prefix_failure_turn=0)
+        result = ExperimentRunner(
+            runtime=runtime,
+            graph=graph,
+            generator=RuleBasedMemoryGenerator(),
+            config=config,
+        ).run()
+
+        episode = result.baseline_episodes[0]
+        self.assertEqual(len(episode.turns), 2)
+        self.assertFalse(episode.turns[0].success)
+        self.assertTrue(episode.turns[1].success)
+        self.assertTrue(episode.success)
+        self.assertEqual(len(runtime.sessions[0].final_trajectory or []), 2)
+
+    def test_successful_empty_turn_creates_a_wait_self_loop(self) -> None:
+        class WaitingThenCallingAgent:
+            def run_turn(self, prepared, memory_text, executor, **_):
+                del memory_text
+                if prepared.turn_index == 0:
+                    return SimpleNamespace(
+                        call_steps=[],
+                        result_steps=[],
+                        raw_responses=["Please provide the missing parameter."],
+                        input_tokens=1,
+                        output_tokens=1,
+                        query_latency_seconds=0.0,
+                        query_steps=1,
+                        force_quit=False,
+                    )
+                calls = ["advance(turn=1)"]
+                return SimpleNamespace(
+                    call_steps=[calls],
+                    result_steps=[executor(calls)],
+                    raw_responses=[calls, ""],
+                    input_tokens=1,
+                    output_tokens=1,
+                    query_latency_seconds=0.0,
+                    query_steps=2,
+                    force_quit=False,
+                )
+
+        config = ExperimentConfig(case_ids=["fake:case_a"], run_baseline=False)
+        graph = GraphStore.create(QueryEmbedder(), config.graph)
+        result = ExperimentRunner(
+            runtime=FakeRuntime(turn_count=2, allow_empty_calls=True),
+            graph=graph,
+            generator=RuleBasedMemoryGenerator(),
+            config=config,
+            agent_factory=lambda _: WaitingThenCallingAgent(),
+        ).run()
+
+        episode = result.stage2_episodes[0]
+        self.assertTrue(episode.success)
+        self.assertTrue(episode.turns[0].success)
+        self.assertEqual(
+            episode.turns[0].source_summary,
+            episode.turns[0].destination_summary,
+        )
+        self.assertTrue(
+            any(
+                edge.source_node_id == edge.destination_node_id
+                for edge in result.graph.data.edges.values()
+            )
+        )
 
 
 if __name__ == "__main__":

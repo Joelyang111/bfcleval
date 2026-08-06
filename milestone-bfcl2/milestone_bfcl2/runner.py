@@ -74,6 +74,8 @@ class EpisodeWorker:
             else self.runtime.build_agent(case, self.config.agent)
         )
         turns: list[TurnExecution] = []
+        model_call_steps_by_turn: list[list[list[str]]] = []
+        force_terminated = False
         current_summary: MilestoneSummary | None = None
         confirmed_progress: list[str] = []
 
@@ -110,7 +112,6 @@ class EpisodeWorker:
                 else MemoryInjection.empty()
             )
             memory_text = injection.prompt_text or None
-            gt_outputs = session.execute_gt_turn(turn_index)
             output = agent.run_turn(
                 prepared,
                 memory_text,
@@ -118,16 +119,17 @@ class EpisodeWorker:
                 max_query_steps=self.config.agent.max_steps_per_turn + 1,
                 continuation=False,
             )
-            validation = session.validate_turn(
-                turn_index,
-                output.call_steps,
-                output.result_steps,
-                gt_outputs,
+            model_call_steps_by_turn.append(output.call_steps)
+            # Do not score with Stage-1's custom validator.  The diagnostic
+            # itself is a replay through BFCL's original multi_turn_checker;
+            # final accuracy below uses the same checker over every turn.
+            validation = session.official_validate_prefix(
+                model_call_steps_by_turn,
+                self.config.agent.model,
             )
             success = bool(validation.get("valid"))
             state_after = redact(session.model_state())
             if success:
-                session.commit_model_turn(output.result_steps)
                 confirmed_progress.append(
                     self._progress_text(
                         current_query=current_query,
@@ -148,22 +150,34 @@ class EpisodeWorker:
                 else flatten_query(next_messages)
             )
             destination = None
+            # In prompt mode, an undecodable natural-language clarification is
+            # BFCL's representation of "no function call this turn".  When
+            # that empty trajectory passes the official checker, preserve it
+            # as a successful wait self-loop instead of inventing a failed or
+            # state-changing transition.
+            is_wait_transition = success and not any(output.call_steps)
             if success:
-                destination = self._summarize_boundary(
-                    job.mode,
-                    {
-                        "current_query": current_query,
-                        "next_query": next_query,
-                        "current_state": state_after,
-                        "confirmed_progress": "\n".join(confirmed_progress),
-                        "previous_milestone": current_summary.embedding_text(),
-                        "completed_tool_calls": output.call_steps,
-                        "completed_tool_results": output.result_steps,
-                        "bfcl_validation": validation,
-                        "terminal": terminal,
-                    }
-                )
-                if destination.user_query != next_query or destination.terminal != terminal:
+                if is_wait_transition and not terminal:
+                    destination = current_summary
+                else:
+                    destination = self._summarize_boundary(
+                        job.mode,
+                        {
+                            "current_query": current_query,
+                            "next_query": next_query,
+                            "current_state": state_after,
+                            "confirmed_progress": "\n".join(confirmed_progress),
+                            "previous_milestone": current_summary.embedding_text(),
+                            "completed_tool_calls": output.call_steps,
+                            "completed_tool_results": output.result_steps,
+                            "bfcl_validation": validation,
+                            "terminal": terminal,
+                        }
+                    )
+                if (
+                    not is_wait_transition
+                    and (destination.user_query != next_query or destination.terminal != terminal)
+                ):
                     # The boundary contract is enforced even for a misbehaving LLM.
                     destination = MilestoneSummary(
                         user_query=next_query,
@@ -208,15 +222,43 @@ class EpisodeWorker:
                     ),
                     batch_id=job.batch_id,
                 )
-            if not success and self.config.terminate_episode_on_failure:
+            # Upstream BFCL generates the whole multi-turn trajectory before
+            # invoking its checker.  A failed prefix is therefore not a reason
+            # to truncate Stage-2 inference; only an inference force-quit is.
+            if bool(getattr(output, "force_quit", False)):
+                force_terminated = True
                 break
-            if destination is not None:
+            if is_wait_transition and not terminal:
+                # The self-loop records the successful abstention. The next
+                # user clarification is a new source boundary over the same
+                # environment state, not an artificial tool transition.
+                current_summary = self._summarize_boundary(
+                    job.mode,
+                    {
+                        "current_query": next_query,
+                        "next_query": next_query,
+                        "current_state": state_after,
+                        "confirmed_progress": "\n".join(confirmed_progress),
+                        "previous_milestone": current_summary.embedding_text(),
+                        "terminal": False,
+                    },
+                )
+            elif destination is not None:
                 current_summary = destination
 
-        episode_success = (
-            len(turns) == self.runtime.turn_count(case)
-            and all(turn.success for turn in turns)
+        official_validation = session.official_validate_episode(
+            model_call_steps_by_turn,
+            self.config.agent.model,
+            force_terminated=force_terminated,
         )
+        episode_success = bool(official_validation.get("valid"))
+        error = ""
+        if not episode_success:
+            error = str(
+                official_validation.get("error_message")
+                or official_validation.get("error_type")
+                or "Official BFCL evaluation failed."
+            )
         return EpisodeExecution(
             episode_id=job.episode_id,
             batch_id=job.batch_id,
@@ -227,6 +269,8 @@ class EpisodeWorker:
             success=episode_success,
             turns=turns,
             elapsed_seconds=round(time.monotonic() - started, 6),
+            bfcl_validation=redact(official_validation),
+            error=error,
         )
 
     @staticmethod

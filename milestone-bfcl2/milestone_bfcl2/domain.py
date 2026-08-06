@@ -497,6 +497,7 @@ class EpisodeExecution:
     success: bool
     turns: list[TurnExecution]
     elapsed_seconds: float = 0.0
+    bfcl_validation: dict[str, Any] = field(default_factory=dict)
     error: str = ""
 
     @classmethod
@@ -511,6 +512,7 @@ class EpisodeExecution:
             success=bool(raw.get("success", False)),
             turns=[TurnExecution.from_dict(item) for item in raw.get("turns", [])],
             elapsed_seconds=float(raw.get("elapsed_seconds", 0.0)),
+            bfcl_validation=dict(raw.get("bfcl_validation", {})),
             error=str(raw.get("error", "")),
         )
 

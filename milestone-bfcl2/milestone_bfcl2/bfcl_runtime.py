@@ -72,7 +72,11 @@ class BFCLRuntime:
         return self._bfcl.BFCLSession(case)
 
     def build_agent(self, case: Any, config: AgentConfig) -> Any:
-        if config.provider in {"openai_chat_fc", "openai_compatible"}:
+        if config.provider in {
+            "openai_chat_fc",
+            "openai_chat_prompt",
+            "openai_compatible",
+        }:
             from .agents import build_agent
 
             return build_agent(case, config)

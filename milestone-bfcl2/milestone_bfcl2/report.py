@@ -193,11 +193,16 @@ def _case_section(case_id: str, groups: dict[str, list[EpisodeExecution]]) -> st
 def _episode_html(episode: EpisodeExecution) -> str:
     turns = "".join(_turn_html(turn) for turn in episode.turns)
     error = f'<pre>{_h(episode.error)}</pre>' if episode.error else ""
+    official_validation = (
+        f'<details><summary>官方 BFCL 最终判分</summary><pre>{_j(episode.bfcl_validation)}</pre></details>'
+        if episode.bfcl_validation
+        else ""
+    )
     return (
         f'<details class="episode"><summary><strong>Episode {episode.repetition + 1}</strong>'
         f'<span class="{"ok" if episode.success else "bad"}">{"成功" if episode.success else "失败"}</span></summary>'
         f'<div class="episode-meta">batch={episode.batch_id} · worker={episode.worker_id} · '
-        f'{episode.elapsed_seconds:.3f}s · turns={len(episode.turns)}</div>{error}{turns}</details>'
+        f'{episode.elapsed_seconds:.3f}s · turns={len(episode.turns)}</div>{official_validation}{error}{turns}</details>'
     )
 
 

@@ -112,6 +112,27 @@ class RuleBasedMemoryGenerator(MemoryGenerator):
     ) -> dict[str, Any]:
         calls = [call for step in trajectory.get("tool_calls", []) for call in step]
         if trajectory_success:
+            if not calls:
+                return {
+                    "analysis": (
+                        "The official BFCL checker accepted an empty-call "
+                        "turn, so the correct action was to wait for the "
+                        "missing user information or newly available function."
+                    ),
+                    "insights": [
+                        "When required information or capability is unavailable, abstaining from tool calls preserves the environment state."
+                    ],
+                    "rules": [
+                        {
+                            "condition": "A required parameter is absent or no available function can satisfy the request.",
+                            "action": "Do not guess or invoke a tool; clearly request the missing information or explain that an appropriate function is unavailable, then wait for the next turn.",
+                            "reason": "A successful empty-call BFCL turn confirms that acting without the prerequisite would be speculative.",
+                        }
+                    ],
+                    "checklist": [
+                        "the required parameter or newly supplied function is available before tool execution resumes"
+                    ],
+                }
             return {"analysis": "Validated trajectory reached the target.", "insights": [], "rules": ([{"condition": "When this milestone transition is required.", "action": f"Use the validated sequence: {', then '.join(calls) or 'no tool call'}; verify the resulting state.", "reason": "Validation confirmed this transition."}] if calls else []), "checklist": ["required resulting environment state is confirmed"]}
         return {"analysis": failure_reason or "BFCL validation failed.", "insights": [], "rules": [{"condition": "When the required state or result is unconfirmed.", "action": "Avoid advancing; instead verify outcomes and missing prerequisites.", "reason": "Unconfirmed state caused validation failure."}], "checklist": ["required transition prerequisites are confirmed"]}
 
